@@ -5,36 +5,41 @@
 
 ---
 
-## ⚠️ Reglas Obligatorias de Git, Ramas y Alcance (EJECUTAR ANTES DE ESCRIBIR CÓDIGO)
+## ⚠️ Reglas Obligatorias de Onboarding, Git y Alcance (EJECUTAR ANTES DE ESCRIBIR CÓDIGO)
 
 Este repositorio usa un flujo de **diseño en paralelo por ramas**: cada compañero desarrolla su propia propuesta visual de Frontend en una rama independiente para comparar diseños y elegir el mejor, utilizando todos el mismo motor Backend sin interferir entre sí.
 
-**Como agente de IA, DEBES cumplir estas 5 reglas estrictas antes de crear o editar cualquier archivo:**
+**Como agente de IA, DEBES cumplir estas reglas estrictas antes de crear o editar cualquier archivo:**
 
-1. **Verificar y crear rama propia antes de empezar:**
-   - Ejecuta `git branch --show-current`.
-   - Si la rama actual es `main` (o `master`), **NO hagas ningún cambio todavía**. Pregunta al usuario su nombre/alias (si no lo conoces) y crea inmediatamente su rama personal con el formato `frontend/<nombre>`:
+1. **Identifica primero quién está desarrollando (Paso 0 obligatorio):**
+   - Antes de escribir código o modificar archivos, **pregunta explícitamente al desarrollador**:
+     - **¿Quién está desarrollando hoy?** (nombre o alias corto, en minúsculas y sin espacios, ej. `carlos`, `ana`) para asociar correctamente su rama (`frontend/<nombre>`) y su carpeta (`frontend-<nombre>/`).
+     - **¿Qué stack y estilo visual quieres para tu propuesta?** (framework preferido, paleta clara/oscura, enfoque de UI) para adaptar mejor cada componente a su idea desde el inicio.
+   - Si no conoces su nombre o alias, **detente y pregúntalo antes de crear ramas o carpetas**.
+2. **Verificar y crear rama propia antes de empezar:**
+   - Ejecuta `git branch --show-current` y `git status`.
+   - Si la rama actual es `main` (o `master`), o no corresponde a `frontend/<nombre>`, **NO hagas ningún cambio todavía**. Crea o cámbiate inmediatamente a su rama personal partiendo de `main`:
      ```bash
      git checkout -b frontend/<nombre>
      ```
      *(Ejemplo: `git checkout -b frontend/carlos`, `git checkout -b frontend/ana`).*
-2. **Prohibido tocar `main`:**
+3. **Prohibido tocar `main`:**
    - **NUNCA** hagas `git commit`, `git merge`, `git rebase` ni `git push` hacia `main`.
    - Todos los commits y pushes deben ir **exclusivamente** a la rama personal del compañero:
      ```bash
      git push -u origin frontend/<nombre>
      ```
-3. **Carpeta dedicada por compañero (`frontend-<nombre>/`):**
-   - Crea todo el proyecto de Frontend dentro de una carpeta propia en la raíz del repositorio llamada **`frontend-<nombre>/`** (por ejemplo `frontend-carlos/`, `frontend-ana/`).
+4. **Carpeta dedicada por compañero (`frontend-<nombre>/`):**
+   - Crea todo el proyecto de Frontend dentro de una carpeta propia en la raíz del repositorio llamada **`frontend-<nombre>/`** (por ejemplo `frontend-carlos/`, `frontend-ana/`), verificando primero que no exista conflicto con la carpeta de otro compañero.
    - **No** uses el nombre genérico `frontend/`, ya que está intencionalmente ignorado en `.gitignore`.
-4. **Backend en modo SOLO LECTURA (no modificar):**
+5. **Backend en modo SOLO LECTURA (no modificar):**
    - **No edites, renombres ni borres** ningún archivo dentro de `backend/` ni `docker-compose.yml`. El motor de IA, la auditoría Anexo 22, la base de datos SQLite y los endpoints `/api/v1/*` ya están terminados, probados y dockerizados.
    - Para levantar el backend localmente y probar tu diseño, ejecuta desde la raíz del repo:
      ```bash
      docker compose up --build -d
      ```
      (Quedará disponible en `http://localhost:8000` con Swagger en `http://localhost:8000/docs`).
-5. **Libertad creativa total en diseño y tecnología:**
+6. **Libertad creativa total en diseño y tecnología:**
    - Tienes libertad absoluta para elegir el framework/stack (React, Next.js, Vue, Svelte, Vite, Tailwind, etc.), la identidad visual, paletas de colores, animaciones y arquitectura de pantallas.
    - El único requisito técnico es consumir los endpoints `/api/v1/*` respetando estrictamente los contratos de `backend/docs/api-types.ts` y `backend/docs/openapi.json`.
 

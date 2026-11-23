@@ -41,19 +41,20 @@ En este repositorio cada compañero desarrolla su propia propuesta de diseño de
 
 ### Reglas obligatorias antes de empezar
 
-1. **Nunca trabajes ni hagas `push` directo en `main`** (`main` se mantiene limpia únicamente con el Backend + Docker + Docs).
-2. **Crea tu rama personal** desde `main` antes de editar o crear archivos:
+1. **Identifica quién está desarrollando (si usas un agente de IA):** al iniciar la sesión, el asistente de IA preguntará tu **nombre/alias** y tu **enfoque visual / stack** para ubicarte en la rama correcta y adaptar el diseño sin mezclar archivos con otros compañeros.
+2. **Nunca trabajes ni hagas `push` directo en `main`** (`main` se mantiene limpia únicamente con el Backend + Docker + Docs).
+3. **Crea tu rama personal** desde `main` antes de editar o crear archivos:
    ```bash
    git checkout main
    git pull origin main
    git checkout -b frontend/<tu-nombre>
    ```
    *(Ejemplo: `git checkout -b frontend/carlos`, `git checkout -b frontend/ana`).*
-3. **Crea tu proyecto en tu propia carpeta `frontend-<tu-nombre>/`** en la raíz del repositorio (por ejemplo `frontend-carlos/`).
+4. **Crea tu proyecto en tu propia carpeta `frontend-<tu-nombre>/`** en la raíz del repositorio (por ejemplo `frontend-carlos/`).
    - No uses el nombre genérico `frontend/`, ya que está intencionalmente ignorado en `.gitignore`.
-4. **No modifiques `backend/` ni `docker-compose.yml`**: el backend está terminado y probado; solo consúmelo vía `/api/v1/*`.
-5. **Libertad creativa total**: puedes usar el stack que prefieras (React, Next.js, Vue, Svelte, Vite, Tailwind, etc.) y proponer tu propio diseño visual y UX.
-6. **Sube tus avances solo a tu rama**:
+5. **No modifiques `backend/` ni `docker-compose.yml`**: el backend está terminado y probado; solo consúmelo vía `/api/v1/*`.
+6. **Libertad creativa total**: puedes usar el stack que prefieras (React, Next.js, Vue, Svelte, Vite, Tailwind, etc.) y proponer tu propio diseño visual y UX.
+7. **Sube tus avances solo a tu rama**:
    ```bash
    git add frontend-<tu-nombre>
    git commit -m "feat(frontend): propuesta de diseño <tu-nombre>"
