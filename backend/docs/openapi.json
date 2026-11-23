@@ -1,0 +1,1844 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Comercio App — API de Auditoría Documental y Cálculos Aduanales",
+    "version": "2.0.0",
+    "description": "API REST v1 para ingesta de expedientes aduanales (.zip, PDF, XML, XLSX, SAAI M3), clasificación ML en 23 clases documentales, auditoría normativa Anexo 22, cálculos aritméticos Art. 64/65 LA (Importación y Exportación), persistencia SQLite con bóveda binaria BLOB y exportación de paquetes .zip ordenados anti-multas."
+  },
+  "paths": {
+    "/": {
+      "get": {
+        "tags": [
+          "Sistema"
+        ],
+        "summary": "Información raíz del API",
+        "description": "Resumen raíz del servicio API con enlaces a documentación interactiva.",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "Operación exitosa"
+          },
+          "400": {
+            "description": "Solicitud inválida o archivo corrupto",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Expediente o recurso no encontrado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/health": {
+      "get": {
+        "tags": [
+          "Sistema"
+        ],
+        "summary": "Estado de salud del API, Modelo ML y SQLite",
+        "description": "Verifica el estado operativo del motor ML (23 clases), caché RAM y base de datos SQLite.",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "Operación exitosa",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Solicitud inválida o archivo corrupto",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Expediente o recurso no encontrado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/catalogo/clases": {
+      "get": {
+        "tags": [
+          "Catálogo Normativo"
+        ],
+        "summary": "Catálogo de las 23 clases documentales y 5 carpetas normativas",
+        "description": "Devuelve las 23 clases documentales soportadas por el clasificador ML y su carpeta normativa en el .zip.",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "Operación exitosa",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CatalogoClasesResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Solicitud inválida o archivo corrupto",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Expediente o recurso no encontrado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/expedientes/analizar": {
+      "post": {
+        "tags": [
+          "Expedientes"
+        ],
+        "summary": "Ingestar, clasificar, auditar y calcular liquidación aduanal de un lote o .zip",
+        "description": "Ingesta archivos/ZIPs en RAM, parsea en paralelo, clasifica en 23 clases, audita y guarda en SQLite.",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "Operación exitosa",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CustomsGraphResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Solicitud inválida o archivo corrupto",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Expediente o recurso no encontrado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "files": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "format": "binary"
+                    },
+                    "description": "Uno o más archivos (.zip, .pdf, .xml, .xlsx, .m3, .err)"
+                  }
+                },
+                "required": [
+                  "files"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/expedientes/{identificador}/exportar-zip": {
+      "get": {
+        "tags": [
+          "Expedientes"
+        ],
+        "summary": "Descargar expediente organizado en .zip con archivos originales intactos",
+        "description": "Organiza documentos por carpetas normativas y devuelve un ZIP descargable anti-multas.",
+        "parameters": [
+          {
+            "name": "identificador",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Archivo .zip binario con las 5 carpetas normativas, archivos originales intactos, dictamen JSON e índice TXT.",
+            "headers": {
+              "Content-Disposition": {
+                "description": "Nombre sugerido del archivo, ej. attachment; filename=\"EXPEDIENTE_6090646_MME080328NM0_ORDENADO.zip\"",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/zip": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Solicitud inválida o archivo corrupto",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Expediente o recurso no encontrado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/expedientes": {
+      "get": {
+        "tags": [
+          "Expedientes"
+        ],
+        "summary": "Listar expedientes guardados en SQLite con filtros opcionales",
+        "description": "Lista expedientes persistidos en SQLite filtrables por semáforo, clave de pedimento o texto libre.",
+        "parameters": [
+          {
+            "name": "semaforo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "cve_pedimento",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 50
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Operación exitosa",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExpedientesListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Solicitud inválida o archivo corrupto",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Expediente o recurso no encontrado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/expedientes/{db_id}": {
+      "get": {
+        "tags": [
+          "Expedientes"
+        ],
+        "summary": "Obtener detalle completo, grafo, documentos y cálculos de un expediente en SQLite",
+        "description": "Devuelve la cabecera, lista de documentos clasificados, hallazgos y grafo completo de un expediente.",
+        "parameters": [
+          {
+            "name": "db_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Operación exitosa",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExpedienteDetalleResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Solicitud inválida o archivo corrupto",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Expediente o recurso no encontrado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "Expedientes"
+        ],
+        "summary": "Eliminar un expediente de SQLite",
+        "description": "Elimina un expediente de SQLite junto con sus documentos y hallazgos en cascada.",
+        "parameters": [
+          {
+            "name": "db_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Operación exitosa",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExpedienteDeleteResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Solicitud inválida o archivo corrupto",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Expediente o recurso no encontrado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/bitacora": {
+      "get": {
+        "tags": [
+          "Auditoría y Bitácora"
+        ],
+        "summary": "Consultar bitácora persistente de operaciones (Audit Trail SQLite)",
+        "description": "Retorna la bitácora persistente de operaciones almacenada en SQLite con filtros opcionales.",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 120
+            }
+          },
+          {
+            "name": "expediente_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "modulo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "nivel",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Operación exitosa",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BitacoraResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Solicitud inválida o archivo corrupto",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Expediente o recurso no encontrado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "ErrorResponse": {
+        "type": "object",
+        "description": "Error estándar devuelto cuando una solicitud es inválida o un expediente no existe.",
+        "required": [
+          "detail"
+        ],
+        "properties": {
+          "detail": {
+            "type": "string",
+            "description": "Mensaje explicativo del error en español."
+          }
+        },
+        "example": {
+          "detail": "Expediente #999 no encontrado en SQLite."
+        }
+      },
+      "DatabaseStats": {
+        "type": "object",
+        "description": "Métricas en vivo de las 5 tablas relacionales de SQLite (aduana_sistema.db).",
+        "required": [
+          "motor",
+          "db_path",
+          "db_size_kb",
+          "total_expedientes",
+          "expedientes_usuario",
+          "total_documentos",
+          "total_archivos_binarios",
+          "volumen_binarios_kb",
+          "total_hallazgos",
+          "total_eventos_bitacora"
+        ],
+        "properties": {
+          "motor": {
+            "type": "string",
+            "example": "SQLite3"
+          },
+          "db_path": {
+            "type": "string",
+            "example": "/app/App/backend/aduana_sistema.db"
+          },
+          "db_size_kb": {
+            "type": "number",
+            "example": 184.0
+          },
+          "total_expedientes": {
+            "type": "integer",
+            "example": 3
+          },
+          "expedientes_usuario": {
+            "type": "integer",
+            "example": 3
+          },
+          "total_documentos": {
+            "type": "integer",
+            "example": 24
+          },
+          "total_archivos_binarios": {
+            "type": "integer",
+            "example": 24
+          },
+          "volumen_binarios_kb": {
+            "type": "number",
+            "example": 1420.5
+          },
+          "total_hallazgos": {
+            "type": "integer",
+            "example": 1
+          },
+          "total_eventos_bitacora": {
+            "type": "integer",
+            "example": 18
+          }
+        }
+      },
+      "HealthResponse": {
+        "type": "object",
+        "description": "Estado de salud del servidor, clasificador ML (.joblib) y base de datos SQLite.",
+        "required": [
+          "status",
+          "version",
+          "modelo_cargado",
+          "clases_soportadas",
+          "expedientes_disponibles",
+          "database"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "example": "healthy"
+          },
+          "version": {
+            "type": "string",
+            "example": "2.0.0"
+          },
+          "modelo_cargado": {
+            "type": "boolean",
+            "example": true
+          },
+          "clases_soportadas": {
+            "type": "integer",
+            "example": 23
+          },
+          "expedientes_disponibles": {
+            "type": "integer",
+            "example": 48
+          },
+          "database": {
+            "$ref": "#/components/schemas/DatabaseStats"
+          }
+        }
+      },
+      "ClaseDocumentalItem": {
+        "type": "object",
+        "required": [
+          "codigo",
+          "nombre_amigable",
+          "descripcion",
+          "carpeta_normativa"
+        ],
+        "properties": {
+          "codigo": {
+            "type": "string",
+            "example": "PEDIMENTO_PDF"
+          },
+          "nombre_amigable": {
+            "type": "string",
+            "example": "Pedimento Aduanal"
+          },
+          "descripcion": {
+            "type": "string",
+            "example": "Documento principal PDF"
+          },
+          "carpeta_normativa": {
+            "type": "string",
+            "example": "01_Pedimento_y_Despacho_SAAI"
+          }
+        }
+      },
+      "CatalogoClasesResponse": {
+        "type": "object",
+        "description": "Catálogo de las 23 clases documentales aduanales y las 5 carpetas normativas del .zip.",
+        "required": [
+          "total_clases",
+          "total_carpetas_normativas",
+          "carpetas_normativas",
+          "clases"
+        ],
+        "properties": {
+          "total_clases": {
+            "type": "integer",
+            "example": 23
+          },
+          "total_carpetas_normativas": {
+            "type": "integer",
+            "example": 5
+          },
+          "carpetas_normativas": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "example": [
+              "01_Pedimento_y_Despacho_SAAI",
+              "02_Valor_Comercial_y_CFDI",
+              "03_Declaraciones_VUCEM_COVE_y_eDoc",
+              "04_Transporte_Logistica_y_Empaque",
+              "05_Valoracion_Art59_Origen_y_Calidad"
+            ]
+          },
+          "clases": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ClaseDocumentalItem"
+            }
+          }
+        }
+      },
+      "SummaryMetric": {
+        "type": "object",
+        "required": [
+          "label",
+          "value"
+        ],
+        "properties": {
+          "label": {
+            "type": "string",
+            "example": "Tamaño"
+          },
+          "value": {
+            "type": "string",
+            "example": "48.2 KB"
+          }
+        }
+      },
+      "NodeLineage": {
+        "type": "object",
+        "required": [
+          "archivoOrigen",
+          "paginas",
+          "moduloExtractor",
+          "tiempoProcesamiento",
+          "sha256"
+        ],
+        "properties": {
+          "archivoOrigen": {
+            "type": "string",
+            "example": "M3483277.092"
+          },
+          "paginas": {
+            "type": "string",
+            "example": "1"
+          },
+          "moduloExtractor": {
+            "type": "string",
+            "example": "Parser Multiformato"
+          },
+          "tiempoProcesamiento": {
+            "type": "string",
+            "example": "1.2 ms"
+          },
+          "sha256": {
+            "type": "string",
+            "example": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          }
+        }
+      },
+      "AuditAlert": {
+        "type": "object",
+        "description": "Hallazgo normativo o discrepancia aritmética detectada por el auditor.",
+        "required": [
+          "codigo",
+          "titulo",
+          "descripcion",
+          "infraccion",
+          "sancionEstimada"
+        ],
+        "properties": {
+          "codigo": {
+            "type": "string",
+            "example": "INCOTERM-SIN-INCREMENTABLES"
+          },
+          "titulo": {
+            "type": "string",
+            "example": "Incoterm EXW sin fletes ni incrementables declarados"
+          },
+          "descripcion": {
+            "type": "string",
+            "example": "Se declaró Incoterm EXW con $0.00 MXN de incrementables."
+          },
+          "infraccion": {
+            "type": "string",
+            "example": "Art. 65 Fracc. I Ley Aduanera y Art. 81 RLA"
+          },
+          "sancionEstimada": {
+            "type": "string",
+            "example": "$4,850 a $7,280 MXN"
+          }
+        }
+      },
+      "NodeAudit": {
+        "type": "object",
+        "required": [
+          "estado",
+          "alertas"
+        ],
+        "properties": {
+          "estado": {
+            "type": "string",
+            "example": "CUMPLIMIENTO_VERIFICADO"
+          },
+          "alertas": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AuditAlert"
+            }
+          }
+        }
+      },
+      "GraphNode": {
+        "type": "object",
+        "description": "Nodo del grafo documental con coordenadas (x, y) en 4 columnas semánticas.",
+        "required": [
+          "id",
+          "type",
+          "subtype",
+          "folio",
+          "format",
+          "status",
+          "x",
+          "y",
+          "summaryMetrics",
+          "attributes",
+          "lineage",
+          "audit"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "example": "node_0_saai_pedimento_m3"
+          },
+          "type": {
+            "type": "string",
+            "example": "Archivo Pedimento SAAI M3"
+          },
+          "subtype": {
+            "type": "string",
+            "example": "Estructura plana con pipes (Anexo 22)"
+          },
+          "folio": {
+            "type": "string",
+            "example": "M3483277.092"
+          },
+          "format": {
+            "type": "string",
+            "enum": [
+              "PDF",
+              "XML",
+              "XLSX",
+              "M3",
+              "TXT",
+              "ERR",
+              "FALTANTE"
+            ],
+            "example": "092"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "warn",
+              "danger",
+              "info"
+            ],
+            "example": "ok"
+          },
+          "x": {
+            "type": "integer",
+            "description": "Columna semántica: 80 (VUCEM), 440 (Pedimento), 800 (Comercial), 1160 (Valoración).",
+            "example": 440
+          },
+          "y": {
+            "type": "integer",
+            "example": 80
+          },
+          "summaryMetrics": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SummaryMetric"
+            }
+          },
+          "attributes": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "lineage": {
+            "$ref": "#/components/schemas/NodeLineage"
+          },
+          "audit": {
+            "$ref": "#/components/schemas/NodeAudit"
+          }
+        }
+      },
+      "GraphEdge": {
+        "type": "object",
+        "description": "Arista dirigida entre dos nodos del grafo (`from` -> `to`).",
+        "required": [
+          "id",
+          "from",
+          "to",
+          "label",
+          "type",
+          "isDashed",
+          "isDanger"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "example": "edge_node_0_node_1"
+          },
+          "from": {
+            "type": "string",
+            "example": "node_0_saai_pedimento_m3"
+          },
+          "to": {
+            "type": "string",
+            "example": "node_1_cove_formato_pdf"
+          },
+          "label": {
+            "type": "string",
+            "example": "COVE COVE2680W8W05"
+          },
+          "type": {
+            "type": "string",
+            "example": "comercial"
+          },
+          "isDashed": {
+            "type": "boolean",
+            "example": false
+          },
+          "isDanger": {
+            "type": "boolean",
+            "example": false
+          }
+        }
+      },
+      "ContributionItem": {
+        "type": "object",
+        "description": "Contribución fiscal liquidada en registros 509/510/557 (DTA, PRV, IVA PRV, IGI, IVA).",
+        "required": [
+          "clave",
+          "sigla",
+          "nombre",
+          "tasa",
+          "montoMxn"
+        ],
+        "properties": {
+          "clave": {
+            "type": "string",
+            "example": "3"
+          },
+          "sigla": {
+            "type": "string",
+            "example": "IVA"
+          },
+          "nombre": {
+            "type": "string",
+            "example": "Impuesto al Valor Agregado (16% LIVA)"
+          },
+          "tasa": {
+            "type": "number",
+            "example": 16.0
+          },
+          "montoMxn": {
+            "type": "number",
+            "example": 42840.0
+          }
+        }
+      },
+      "ArithmeticCheckResult": {
+        "type": "object",
+        "description": "Resultado de una validación matemática o cotejo cruzado contra documentos soporte.",
+        "required": [
+          "codigo",
+          "nombre",
+          "formula",
+          "valorEsperado",
+          "valorDeclarado",
+          "diferencia",
+          "tolerancia",
+          "moneda",
+          "cumple",
+          "detalle"
+        ],
+        "properties": {
+          "codigo": {
+            "type": "string",
+            "example": "FORMULA_VALOR_ADUANA_ART65"
+          },
+          "nombre": {
+            "type": "string",
+            "example": "Determinación de Valor en Aduana en Importación (Art. 64 y 65 LA)"
+          },
+          "formula": {
+            "type": "string",
+            "example": "Valor Comercial MXN + Incrementables (501) ≈ Σ Valor en Aduana MXN (551)"
+          },
+          "valorEsperado": {
+            "type": "number",
+            "example": 267755.0
+          },
+          "valorDeclarado": {
+            "type": "number",
+            "example": 267756.0
+          },
+          "diferencia": {
+            "type": "number",
+            "example": 1.0
+          },
+          "tolerancia": {
+            "type": "number",
+            "example": 60.0
+          },
+          "moneda": {
+            "type": "string",
+            "example": "MXN"
+          },
+          "cumple": {
+            "type": "boolean",
+            "example": true
+          },
+          "detalle": {
+            "type": "string",
+            "example": "Comercial ($256,037.00) + Incrementables ($11,718.00) = $267,755.00 MXN vs Aduana (551) $267,756.00 MXN"
+          }
+        }
+      },
+      "CustomsArithmeticSummary": {
+        "type": "object",
+        "description": "Resumen aritmético aduanal diferenciado para Importación vs Exportación y cotejo cruzado.",
+        "required": [
+          "fuenteDatos",
+          "tipoOperacion",
+          "cvePedimento",
+          "tipoCambio",
+          "monedasDetectadas",
+          "incotermsDetectados",
+          "totalFacturas505",
+          "totalPartidas551",
+          "valorFacturasUsd",
+          "valorPartidasUsd",
+          "valorComercialMxn",
+          "fletesMxn",
+          "segurosMxn",
+          "embalajesMxn",
+          "otrosIncrementablesMxn",
+          "totalIncrementablesMxn",
+          "valorAduanaMxn",
+          "pesoBrutoKg",
+          "totalContribucionesMxn",
+          "exposicionMultasMxn",
+          "estadoAritmetico",
+          "contribuciones",
+          "validaciones"
+        ],
+        "properties": {
+          "fuenteDatos": {
+            "type": "string",
+            "enum": [
+              "SAAI_M3",
+              "PEDIMENTO_PDF",
+              "XML_PDF_RESPALDO"
+            ],
+            "example": "SAAI_M3"
+          },
+          "tipoOperacion": {
+            "type": "string",
+            "enum": [
+              "IMPORTACION",
+              "EXPORTACION_RETORNO"
+            ],
+            "example": "IMPORTACION"
+          },
+          "cvePedimento": {
+            "type": "string",
+            "example": "A1"
+          },
+          "tipoCambio": {
+            "type": "number",
+            "example": 18.0033
+          },
+          "monedasDetectadas": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "example": [
+              "USD"
+            ]
+          },
+          "incotermsDetectados": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "example": [
+              "EXW",
+              "FCA"
+            ]
+          },
+          "totalFacturas505": {
+            "type": "integer",
+            "example": 14
+          },
+          "totalPartidas551": {
+            "type": "integer",
+            "example": 24
+          },
+          "valorFacturasUsd": {
+            "type": "number",
+            "example": 14221.74
+          },
+          "valorPartidasUsd": {
+            "type": "number",
+            "example": 14221.74
+          },
+          "valorComercialMxn": {
+            "type": "number",
+            "example": 256037.0
+          },
+          "fletesMxn": {
+            "type": "number",
+            "example": 6812.0
+          },
+          "segurosMxn": {
+            "type": "number",
+            "example": 0.0
+          },
+          "embalajesMxn": {
+            "type": "number",
+            "example": 0.0
+          },
+          "otrosIncrementablesMxn": {
+            "type": "number",
+            "example": 4906.0
+          },
+          "totalIncrementablesMxn": {
+            "type": "number",
+            "example": 11718.0
+          },
+          "valorAduanaMxn": {
+            "type": "number",
+            "example": 267756.0
+          },
+          "pesoBrutoKg": {
+            "type": "number",
+            "example": 959.34
+          },
+          "totalContribucionesMxn": {
+            "type": "number",
+            "example": 43760.0
+          },
+          "exposicionMultasMxn": {
+            "type": "number",
+            "example": 0.0
+          },
+          "estadoAritmetico": {
+            "type": "string",
+            "example": "CONCILIADO_100"
+          },
+          "contribuciones": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ContributionItem"
+            }
+          },
+          "validaciones": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ArithmeticCheckResult"
+            }
+          }
+        }
+      },
+      "ConsoleLogEntry": {
+        "type": "object",
+        "required": [
+          "id",
+          "time",
+          "timestamp",
+          "module",
+          "raw_module",
+          "level",
+          "msg",
+          "message",
+          "ram_mb"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "example": "job_1732280000_0001"
+          },
+          "time": {
+            "type": "string",
+            "example": "15:45:12.340"
+          },
+          "timestamp": {
+            "type": "string",
+            "example": "15:45:12.340"
+          },
+          "module": {
+            "type": "string",
+            "example": "Aduanero Matemático"
+          },
+          "raw_module": {
+            "type": "string",
+            "example": "AUDITOR-ANEXO22"
+          },
+          "level": {
+            "type": "string",
+            "enum": [
+              "info",
+              "success",
+              "warn",
+              "error"
+            ],
+            "example": "success"
+          },
+          "msg": {
+            "type": "string",
+            "example": "Auditoría completada: Score 100.0% (🟢 APROBADO)"
+          },
+          "message": {
+            "type": "string",
+            "example": "Auditoría completada: Score 100.0% (🟢 APROBADO)"
+          },
+          "duration_ms": {
+            "type": "number",
+            "nullable": true,
+            "example": 18.4
+          },
+          "ram_mb": {
+            "type": "number",
+            "example": 245.2
+          }
+        }
+      },
+      "PipelineMetrics": {
+        "type": "object",
+        "required": [
+          "job_id",
+          "total_duration_ms",
+          "ram_actual_mb",
+          "timings_por_modulo_ms",
+          "total_eventos"
+        ],
+        "properties": {
+          "job_id": {
+            "type": "string",
+            "example": "job_1732280000"
+          },
+          "total_duration_ms": {
+            "type": "number",
+            "example": 42.6
+          },
+          "ram_actual_mb": {
+            "type": "number",
+            "example": 245.2
+          },
+          "timings_por_modulo_ms": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "number"
+            }
+          },
+          "total_eventos": {
+            "type": "integer",
+            "example": 6
+          }
+        }
+      },
+      "IdentidadOperacion": {
+        "type": "object",
+        "required": [
+          "numero_pedimento",
+          "patente",
+          "aduana",
+          "cve_pedimento",
+          "rfc"
+        ],
+        "properties": {
+          "numero_pedimento": {
+            "type": "string",
+            "example": "6090646"
+          },
+          "patente": {
+            "type": "string",
+            "example": "3483"
+          },
+          "aduana": {
+            "type": "string",
+            "example": "240"
+          },
+          "cve_pedimento": {
+            "type": "string",
+            "example": "A1"
+          },
+          "rfc": {
+            "type": "string",
+            "example": "MME080328NM0"
+          }
+        }
+      },
+      "PlanDocumentoOrdenado": {
+        "type": "object",
+        "description": "Ruta normativa destino y nuevo nombre estandarizado asignado a cada archivo para el .zip.",
+        "required": [
+          "index",
+          "archivo_original",
+          "ruta_interna_origen",
+          "sha256",
+          "extension",
+          "peso_kb",
+          "clase_documento",
+          "nombre_amigable",
+          "confianza_pct",
+          "carpeta_normativa",
+          "nombre_estandarizado",
+          "ruta_destino_zip"
+        ],
+        "properties": {
+          "index": {
+            "type": "integer",
+            "example": 0
+          },
+          "archivo_original": {
+            "type": "string",
+            "example": "scan_ped_01.pdf"
+          },
+          "ruta_interna_origen": {
+            "type": "string",
+            "example": "subcarpeta/scan_ped_01.pdf"
+          },
+          "sha256": {
+            "type": "string",
+            "example": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "extension": {
+            "type": "string",
+            "example": ".pdf"
+          },
+          "peso_kb": {
+            "type": "number",
+            "example": 145.8
+          },
+          "clase_documento": {
+            "type": "string",
+            "example": "PEDIMENTO_PDF"
+          },
+          "nombre_amigable": {
+            "type": "string",
+            "example": "Pedimento Aduanal"
+          },
+          "confianza_pct": {
+            "type": "number",
+            "example": 99.4
+          },
+          "carpeta_normativa": {
+            "type": "string",
+            "example": "01_Pedimento_y_Despacho_SAAI"
+          },
+          "nombre_estandarizado": {
+            "type": "string",
+            "example": "PED_6090646_01_PEDIMENTO_PRINCIPAL.pdf"
+          },
+          "ruta_destino_zip": {
+            "type": "string",
+            "example": "01_Pedimento_y_Despacho_SAAI/PED_6090646_01_PEDIMENTO_PRINCIPAL.pdf"
+          }
+        }
+      },
+      "CustomsGraphResponse": {
+        "type": "object",
+        "description": "Respuesta principal de análisis: grafo ontológico, cálculo aduanal, logs y plan de exportación .zip.",
+        "required": [
+          "batchId",
+          "batchName",
+          "generatedAt",
+          "nodes",
+          "edges",
+          "logs"
+        ],
+        "properties": {
+          "batchId": {
+            "type": "string",
+            "example": "batch_upload_job_1732280000"
+          },
+          "batchName": {
+            "type": "string",
+            "example": "Expediente despacho_6090646.zip (🟢 APROBADO)"
+          },
+          "generatedAt": {
+            "type": "string",
+            "example": "2026-11-22T21:45:00Z"
+          },
+          "expediente_db_id": {
+            "type": "integer",
+            "nullable": true,
+            "example": 1
+          },
+          "identidad": {
+            "$ref": "#/components/schemas/IdentidadOperacion"
+          },
+          "calculo_aduanal": {
+            "$ref": "#/components/schemas/CustomsArithmeticSummary"
+          },
+          "nodes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GraphNode"
+            }
+          },
+          "edges": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GraphEdge"
+            }
+          },
+          "estructura_ordenada": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PlanDocumentoOrdenado"
+            }
+          },
+          "logs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ConsoleLogEntry"
+            }
+          },
+          "metrics": {
+            "$ref": "#/components/schemas/PipelineMetrics"
+          }
+        }
+      },
+      "ExpedienteResumenItem": {
+        "type": "object",
+        "required": [
+          "id",
+          "codigo_lote",
+          "origen",
+          "zip_raiz",
+          "numero_pedimento",
+          "score_auditoria",
+          "semaforo",
+          "total_documentos",
+          "total_alertas",
+          "peso_total_kb",
+          "creado_en",
+          "actualizado_en"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "example": 1
+          },
+          "codigo_lote": {
+            "type": "string",
+            "example": "batch_upload_job_1732280000"
+          },
+          "origen": {
+            "type": "string",
+            "example": "INGESTA_USUARIO"
+          },
+          "indice_catalogo": {
+            "type": "integer",
+            "nullable": true,
+            "example": null
+          },
+          "zip_raiz": {
+            "type": "string",
+            "example": "despacho_6090646.zip"
+          },
+          "numero_pedimento": {
+            "type": "string",
+            "example": "6090646"
+          },
+          "patente": {
+            "type": "string",
+            "example": "3483"
+          },
+          "aduana": {
+            "type": "string",
+            "example": "240"
+          },
+          "cve_pedimento": {
+            "type": "string",
+            "example": "A1"
+          },
+          "rfc_importador": {
+            "type": "string",
+            "example": "MME080328NM0"
+          },
+          "score_auditoria": {
+            "type": "number",
+            "example": 100.0
+          },
+          "semaforo": {
+            "type": "string",
+            "example": "🟢 APROBADO"
+          },
+          "total_documentos": {
+            "type": "integer",
+            "example": 24
+          },
+          "total_alertas": {
+            "type": "integer",
+            "example": 0
+          },
+          "peso_total_kb": {
+            "type": "number",
+            "example": 1420.5
+          },
+          "creado_en": {
+            "type": "string",
+            "example": "2026-11-22T21:45:00Z"
+          },
+          "actualizado_en": {
+            "type": "string",
+            "example": "2026-11-22T21:45:00Z"
+          }
+        }
+      },
+      "ExpedientesListResponse": {
+        "type": "object",
+        "required": [
+          "total",
+          "limit",
+          "offset",
+          "estadisticas",
+          "items"
+        ],
+        "properties": {
+          "total": {
+            "type": "integer",
+            "example": 1
+          },
+          "limit": {
+            "type": "integer",
+            "example": 50
+          },
+          "offset": {
+            "type": "integer",
+            "example": 0
+          },
+          "estadisticas": {
+            "$ref": "#/components/schemas/DatabaseStats"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExpedienteResumenItem"
+            }
+          }
+        }
+      },
+      "DocumentoExpedienteItem": {
+        "type": "object",
+        "required": [
+          "id",
+          "expediente_id",
+          "nombre_original",
+          "clase_ml",
+          "carpeta_normativa",
+          "nombre_estandarizado",
+          "tiene_binario",
+          "creado_en"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "example": 1
+          },
+          "expediente_id": {
+            "type": "integer",
+            "example": 1
+          },
+          "sha256": {
+            "type": "string",
+            "example": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "nombre_original": {
+            "type": "string",
+            "example": "M3483277.092"
+          },
+          "ruta_interna": {
+            "type": "string",
+            "example": "M3483277.092"
+          },
+          "extension": {
+            "type": "string",
+            "example": ".092"
+          },
+          "peso_kb": {
+            "type": "number",
+            "example": 12.4
+          },
+          "num_paginas": {
+            "type": "integer",
+            "example": 1
+          },
+          "clase_ml": {
+            "type": "string",
+            "example": "SAAI_PEDIMENTO_M3"
+          },
+          "nombre_amigable": {
+            "type": "string",
+            "example": "Archivo Pedimento SAAI M3"
+          },
+          "confianza_pct": {
+            "type": "number",
+            "example": 99.5
+          },
+          "carpeta_normativa": {
+            "type": "string",
+            "example": "01_Pedimento_y_Despacho_SAAI"
+          },
+          "nombre_estandarizado": {
+            "type": "string",
+            "example": "PED_6090646_01_ARCHIVO_SAAI_M3.092"
+          },
+          "estatus_nodo": {
+            "type": "string",
+            "example": "ok"
+          },
+          "tiene_binario": {
+            "type": "integer",
+            "description": "1 si el BLOB original está guardado en archivos_binarios.",
+            "example": 1
+          },
+          "creado_en": {
+            "type": "string",
+            "example": "2026-11-22T21:45:00Z"
+          }
+        }
+      },
+      "HallazgoAuditoriaItem": {
+        "type": "object",
+        "required": [
+          "id",
+          "expediente_id",
+          "codigo_regla",
+          "titulo",
+          "nivel_riesgo",
+          "creado_en"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "example": 1
+          },
+          "expediente_id": {
+            "type": "integer",
+            "example": 1
+          },
+          "nodo_id": {
+            "type": "string",
+            "example": "node_missing_mv"
+          },
+          "codigo_regla": {
+            "type": "string",
+            "example": "MV-A1-MISSING"
+          },
+          "titulo": {
+            "type": "string",
+            "example": "Falta Manifestación de Valor para importación A1"
+          },
+          "descripcion": {
+            "type": "string",
+            "example": "Las importaciones definitivas clave A1 requieren Manifestación de Valor."
+          },
+          "fundamento_legal": {
+            "type": "string",
+            "example": "Art. 59 Fracc. III Ley Aduanera"
+          },
+          "sancion_estimada": {
+            "type": "string",
+            "example": "$4,850 a $7,280 MXN"
+          },
+          "nivel_riesgo": {
+            "type": "string",
+            "enum": [
+              "CRITICO",
+              "ADVERTENCIA"
+            ],
+            "example": "CRITICO"
+          },
+          "creado_en": {
+            "type": "string",
+            "example": "2026-11-22T21:45:00Z"
+          }
+        }
+      },
+      "ExpedienteDetalleResponse": {
+        "type": "object",
+        "required": [
+          "expediente",
+          "documentos",
+          "hallazgos",
+          "calculo_aduanal",
+          "grafo"
+        ],
+        "properties": {
+          "expediente": {
+            "$ref": "#/components/schemas/ExpedienteResumenItem"
+          },
+          "documentos": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DocumentoExpedienteItem"
+            }
+          },
+          "hallazgos": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HallazgoAuditoriaItem"
+            }
+          },
+          "calculo_aduanal": {
+            "$ref": "#/components/schemas/CustomsArithmeticSummary"
+          },
+          "grafo": {
+            "$ref": "#/components/schemas/CustomsGraphResponse"
+          }
+        }
+      },
+      "ExpedienteDeleteResponse": {
+        "type": "object",
+        "required": [
+          "eliminado",
+          "expediente"
+        ],
+        "properties": {
+          "eliminado": {
+            "type": "boolean",
+            "example": true
+          },
+          "expediente": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "integer",
+                "example": 1
+              },
+              "codigo_lote": {
+                "type": "string",
+                "example": "batch_upload_job_1732280000"
+              },
+              "zip_raiz": {
+                "type": "string",
+                "example": "despacho_6090646.zip"
+              },
+              "numero_pedimento": {
+                "type": "string",
+                "example": "6090646"
+              }
+            }
+          }
+        }
+      },
+      "BitacoraEventItem": {
+        "type": "object",
+        "required": [
+          "id",
+          "timestamp",
+          "modulo",
+          "modulo_frontend",
+          "nivel",
+          "accion",
+          "ram_mb"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "example": 1
+          },
+          "expediente_id": {
+            "type": "integer",
+            "nullable": true,
+            "example": 1
+          },
+          "job_id": {
+            "type": "string",
+            "example": "job_1732280000"
+          },
+          "timestamp": {
+            "type": "string",
+            "example": "2026-11-22 15:45:12.340"
+          },
+          "modulo": {
+            "type": "string",
+            "example": "EXPORTADOR-ZIP"
+          },
+          "modulo_frontend": {
+            "type": "string",
+            "example": "Worker"
+          },
+          "nivel": {
+            "type": "string",
+            "enum": [
+              "info",
+              "success",
+              "warn",
+              "error"
+            ],
+            "example": "success"
+          },
+          "accion": {
+            "type": "string",
+            "example": "Exportado ZIP anti-multas 'EXPEDIENTE_6090646_MME080328NM0_ORDENADO.zip'"
+          },
+          "duracion_ms": {
+            "type": "number",
+            "nullable": true,
+            "example": 4.2
+          },
+          "ram_mb": {
+            "type": "number",
+            "example": 245.2
+          },
+          "detalle_json": {
+            "type": "string",
+            "nullable": true
+          },
+          "zip_raiz": {
+            "type": "string",
+            "nullable": true,
+            "example": "despacho_6090646.zip"
+          },
+          "numero_pedimento": {
+            "type": "string",
+            "nullable": true,
+            "example": "6090646"
+          }
+        }
+      },
+      "BitacoraResponse": {
+        "type": "object",
+        "required": [
+          "estadisticas",
+          "eventos"
+        ],
+        "properties": {
+          "estadisticas": {
+            "$ref": "#/components/schemas/DatabaseStats"
+          },
+          "eventos": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BitacoraEventItem"
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,24 @@
+# =============================================================================
+# Dependencias de Producción — Comercio App Backend API v1
+# =============================================================================
+
+# --- Servidor Web ASGI y Contratos de Datos ---
+fastapi>=0.110.0
+uvicorn[standard]>=0.29.0
+pydantic>=2.6.0
+python-multipart>=0.0.9
+
+# --- Extracción y Parseo Multiformato en RAM (PDF, OCR, XML, Excel) ---
+PyMuPDF>=1.23.0
+opencv-python-headless>=4.8.0
+pytesseract>=0.3.10
+lxml>=5.1.0
+openpyxl>=3.1.2
+
+# --- Inferencia ML (.joblib RandomForest 23 Clases) y Cómputo Numérico ---
+numpy>=1.24.0
+scikit-learn>=1.3.0
+joblib>=1.3.2
+
+# --- Telemetría del Proceso ---
+psutil>=5.9.0

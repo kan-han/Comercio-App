@@ -1,0 +1,18 @@
+services:
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: comercio-aduanal-api
+    ports:
+      - "8000:8000"
+    environment:
+      - ENABLE_DEMO_CATALOG=false
+      - ADUANA_DB_PATH=/workspace/App/backend/data/aduana_sistema.db
+      - MODELO_JOBLIB_PATH=/workspace/App/backend/models/clasificador_aduanal.joblib
+    volumes:
+      - aduana_sqlite_data:/workspace/App/backend/data
+    restart: unless-stopped
+
+volumes:
+  aduana_sqlite_data:

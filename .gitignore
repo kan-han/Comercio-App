@@ -1,0 +1,65 @@
+# =============================================================================
+# .gitignore — Comercio App (Repositorio Ligero Exclusivo de Backend API)
+# =============================================================================
+
+# 1. Excluir Frontend genérico y artefactos de build (cada compañero usa su rama y carpeta frontend-<nombre>/)
+frontend/
+App/frontend/
+node_modules/
+dist/
+build/
+.next/
+.nuxt/
+.vite/
+
+# 2. Excluir Cuadernos Jupyter, Datasets Crudos y Artefactos de Entrenamiento ML
+*.ipynb
+.ipynb_checkpoints/
+ml/
+backend/ml/
+App/backend/ml/
+output_2/
+**/output_2/
+*.jsonl
+*.csv
+expedientes/
+mis_documentos/
+dataset_crudo.json
+grafo_frontend.json
+mapa_clusters.png
+
+# 3. Excluir Base de Datos SQLite (se autocrea desde 0 al iniciar el Backend)
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# 4. Excluir Documentación Interna / Planes de Seguimiento Temporales
+PLAN_SEGUIMIENTO_BACKEND.md
+handoff.md
+TEST_READY.md
+hola.txt
+Docs/
+.antigravitycli/
+
+# 5. Caché de Python, Entornos Virtuales y Variables Locales
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+env/
+.env
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# 6. Archivos de Sistema Operativo e IDEs
+.DS_Store
+Thumbs.db
+*~
+.vscode/
+.idea/
