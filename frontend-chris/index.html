@@ -1,0 +1,281 @@
+<!DOCTYPE html>
+<html lang="es" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Comercio App — Consola Corporativa de Auditoría Aduanera</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        var saved = localStorage.getItem('comercio-chris-theme');
+        document.documentElement.setAttribute('data-theme', saved === 'light' ? 'light' : 'dark');
+      })();
+    </script>
+    <link rel="stylesheet" href="./src/styles/main.css" />
+  </head>
+  <body>
+    <!-- PORTADA INSTITUCIONAL DE BIENVENIDA -->
+    <div id="cover-screen" class="cover-screen">
+      <header class="cover-header">
+        <div class="cover-brand">
+          <div class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 28 28" width="22" height="22" fill="none">
+              <path d="M14 2.5L24 7.5V15.5C24 20.8 19.7 24.4 14 26C8.3 24.4 4 20.8 4 15.5V7.5L14 2.5Z" stroke="currentColor" stroke-width="1.8"/>
+              <path d="M9.5 14.2L12.6 17.3L18.8 11" stroke="#D8A878" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </div>
+          <div>
+            <div class="cover-brand-title">COMERCIO APP</div>
+            <div class="cover-brand-sub mono">AUDITORÍA DOCUMENTAL · ANEXO 22 RGCE</div>
+          </div>
+        </div>
+
+        <div class="cover-header-actions">
+          <div class="cover-status-pill" id="cover-health-pill">
+            <span class="status-dot dot-pending" id="cover-health-dot"></span>
+            <span class="mono" id="cover-health-text">Verificando motor...</span>
+          </div>
+          <button class="btn btn-secondary btn-sm theme-toggle-btn" id="cover-theme-toggle" type="button" title="Cambiar entre modo oscuro y claro">
+            <span class="btn-icon" id="cover-theme-icon"></span>
+            <span id="cover-theme-label">Modo Claro</span>
+          </button>
+        </div>
+      </header>
+
+      <main class="cover-main">
+        <div class="cover-grid">
+          <section class="cover-copy">
+            <div class="cover-kicker mono">PLATAFORMA DE CUMPLIMIENTO ADUANERO · MÉXICO</div>
+            <h1 class="cover-title">
+              Audita tus expedientes aduanales antes de que representen una multa
+            </h1>
+            <p class="cover-desc">
+              <strong>Comercio App</strong> revisa automáticamente tus archivos de Importación y Exportación, identifica documentos faltantes según el <strong>Anexo 22 RGCE</strong>, verifica tus cálculos fiscales (Art. 64 y 65 LA) y organiza todo en un paquete <strong>.ZIP normativo</strong> listo para revisión SAT / ANAM.
+            </p>
+
+            <div class="cover-cta-group">
+              <button class="btn btn-primary cover-cta-primary" id="btn-cover-enter" type="button">
+                <span>Ingresar a la Plataforma</span>
+                <span class="mono" aria-hidden="true">→</span>
+              </button>
+              <button class="btn btn-secondary cover-cta-secondary" id="btn-cover-upload" type="button">
+                <span class="btn-icon" data-icon="upload"></span>
+                <span>Subir Expediente Ahora</span>
+              </button>
+            </div>
+
+            <div class="cover-formats">
+              <span class="mono cover-formats-label">FORMATOS ADMITIDOS:</span>
+              <span class="ext-chip chip-zip">.ZIP</span>
+              <span class="ext-chip chip-pdf">.PDF</span>
+              <span class="ext-chip chip-xml">.XML (COVE/CFDI)</span>
+              <span class="ext-chip">.XLSX</span>
+              <span class="ext-chip chip-m3">.M3 / .092 / .ERR</span>
+            </div>
+          </section>
+
+          <aside class="cover-guide-card" aria-label="Guía breve para el usuario">
+            <div class="cover-guide-head">
+              <div>
+                <div class="cover-guide-eyebrow mono">GUÍA RÁPIDA PARA EL USUARIO</div>
+                <h2 class="cover-guide-title">¿Cómo funciona en 3 pasos?</h2>
+              </div>
+              <span class="badge badge-gold">SIN INSTALACIÓN</span>
+            </div>
+
+            <div class="cover-steps">
+              <div class="cover-step">
+                <div class="cover-step-num mono">01</div>
+                <div class="cover-step-body">
+                  <h3>Sube tu expediente o archivo .ZIP</h3>
+                  <p>Arrastra el paquete completo (incluso con carpetas o ZIPs internos) o selecciona archivos sueltos. El sistema los lee en memoria sin modificar los originales.</p>
+                </div>
+              </div>
+
+              <div class="cover-step">
+                <div class="cover-step-num mono">02</div>
+                <div class="cover-step-body">
+                  <h3>Revisa el grafo de alertas y cálculos</h3>
+                  <p>En segundos verás un mapa claro de tus documentos, qué obligatorios faltan (nodos fantasma) y si tus valores e impuestos cuadran en Importación o Exportación.</p>
+                </div>
+              </div>
+
+              <div class="cover-step">
+                <div class="cover-step-num mono">03</div>
+                <div class="cover-step-body">
+                  <h3>Descarga tu .ZIP ordenado anti-multas</h3>
+                  <p>Exporta tus archivos originales intactos renombrados en las <strong>5 carpetas normativas</strong> junto con el dictamen de auditoría y el índice de cumplimiento.</p>
+                </div>
+              </div>
+            </div>
+
+            <div class="cover-guide-foot">
+              <div class="cover-mini-check">
+                <span class="cover-check-dot"></span>
+                <span>Evidencia intacta por firma <strong>SHA-256</strong></span>
+              </div>
+              <div class="cover-mini-check">
+                <span class="cover-check-dot"></span>
+                <span>Historial y bitácora auditable en <strong>SQLite</strong></span>
+              </div>
+            </div>
+          </aside>
+        </div>
+
+        <section class="cover-trust-strip" aria-label="Garantías de seguridad y cumplimiento">
+          <div class="cover-trust-item">
+            <div class="cover-trust-icon" data-icon="lock"></div>
+            <div>
+              <strong>Integridad garantizada</strong>
+              <span>Tus archivos originales se resguardan bit-a-bit sin alteraciones ni pérdidas.</span>
+            </div>
+          </div>
+          <div class="cover-trust-item">
+            <div class="cover-trust-icon" data-icon="scale"></div>
+            <div>
+              <strong>Criterio legal actualizado</strong>
+              <span>Reglas Anexo 22 RGCE y diferenciación automática entre Importación y Exportación.</span>
+            </div>
+          </div>
+          <div class="cover-trust-item">
+            <div class="cover-trust-icon" data-icon="cpu"></div>
+            <div>
+              <strong>IA transparente (23 clases)</strong>
+              <span>Cada clasificación muestra su nivel de confianza, linaje y fundamento legal.</span>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <footer class="cover-footer mono">
+        <span>Comercio App · Motor de Auditoría Documental y Cálculo Aduanal API v1</span>
+        <span>Propuesta Frontend Corporativa Técnica · frontend/chris</span>
+      </footer>
+    </div>
+
+    <!-- APLICACIÓN PRINCIPAL -->
+    <div id="app" class="app-shell hidden">
+      <aside class="sidebar" aria-label="Navegación principal">
+        <div class="sidebar-brand" id="sidebar-brand-home" role="button" tabindex="0" title="Ir a la página central">
+          <div class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 28 28" width="22" height="22" fill="none">
+              <path d="M14 2.5L24 7.5V15.5C24 20.8 19.7 24.4 14 26C8.3 24.4 4 20.8 4 15.5V7.5L14 2.5Z" stroke="currentColor" stroke-width="1.8"/>
+              <path d="M9.5 14.2L12.6 17.3L18.8 11" stroke="#D8A878" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </div>
+          <div class="brand-text">
+            <div class="brand-title">COMERCIO APP</div>
+            <div class="brand-subtitle">ANEXO 22 RGCE · LEY ADUANERA</div>
+          </div>
+        </div>
+
+        <nav class="sidebar-nav">
+          <div class="nav-section-label">CENTRO DE CONTROL</div>
+          <button class="nav-item active" data-view="inicio" type="button">
+            <span class="nav-icon" data-icon="home"></span>
+            <span class="nav-label">Inicio · Resumen</span>
+          </button>
+
+          <div class="nav-section-label">OPERACIÓN ADUANERA</div>
+          <button class="nav-item" data-view="workspace" type="button">
+            <span class="nav-icon" data-icon="shield-check"></span>
+            <span class="nav-label">Consola de Auditoría</span>
+          </button>
+          <button class="nav-item" data-view="historial" type="button">
+            <span class="nav-icon" data-icon="database"></span>
+            <span class="nav-label">Historial SQLite</span>
+            <span class="nav-count" id="nav-count-expedientes">0</span>
+          </button>
+
+          <div class="nav-section-label">TRAZABILIDAD Y NORMATIVA</div>
+          <button class="nav-item" data-view="bitacora" type="button">
+            <span class="nav-icon" data-icon="terminal"></span>
+            <span class="nav-label">Bitácora (Audit Trail)</span>
+            <span class="nav-count" id="nav-count-bitacora">0</span>
+          </button>
+          <button class="nav-item" data-view="catalogo" type="button">
+            <span class="nav-icon" data-icon="layers"></span>
+            <span class="nav-label">Catálogo ML (23 Clases)</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-footer">
+          <div class="system-panel" id="sidebar-health-panel">
+            <div class="system-panel-header">
+              <span class="status-dot dot-pending" id="health-dot"></span>
+              <span class="system-panel-title" id="health-status-label">Conectando API...</span>
+            </div>
+            <div class="system-panel-grid" id="health-meta-grid">
+              <div class="meta-kv">
+                <span>Motor ML</span>
+                <strong class="mono" id="health-ml">—</strong>
+              </div>
+              <div class="meta-kv">
+                <span>Bóveda BLOB</span>
+                <strong class="mono" id="health-blobs">—</strong>
+              </div>
+              <div class="meta-kv">
+                <span>Versión API</span>
+                <strong class="mono" id="health-version">—</strong>
+              </div>
+              <div class="meta-kv">
+                <span>SQLite</span>
+                <strong class="mono" id="health-db-size">—</strong>
+              </div>
+            </div>
+            <div class="system-panel-links">
+              <a href="/docs" target="_blank" rel="noopener noreferrer">Swagger UI ↗</a>
+              <a href="/redoc" target="_blank" rel="noopener noreferrer">ReDoc ↗</a>
+            </div>
+          </div>
+          <button class="branch-badge mono cover-return-btn" id="btn-show-cover" type="button">
+            <span class="branch-dot"></span>
+            <span>Ver Portada de Bienvenida</span>
+          </button>
+        </div>
+      </aside>
+
+      <div class="main-column">
+        <header class="topbar">
+          <div class="topbar-left">
+            <div class="topbar-eyebrow mono">SISTEMA DE CUMPLIMIENTO ADUANERO · API v1</div>
+            <h1 class="page-title" id="topbar-title">Centro de Control y Cumplimiento Aduanero</h1>
+            <span class="page-subtitle" id="topbar-subtitle">
+              Auditoría Documental Anexo 22 RGCE · Conciliación Art. 64/65 LA · Evidencia SHA-256
+            </span>
+          </div>
+          <div class="topbar-right">
+            <div class="active-batch-pill hidden" id="topbar-active-pill">
+              <span class="pill-dot"></span>
+              <span class="mono" id="topbar-active-pedimento">PED —</span>
+            </div>
+            <button class="btn btn-secondary btn-sm theme-toggle-btn" id="btn-theme-toggle" type="button" title="Cambiar entre modo oscuro y claro">
+              <span class="btn-icon" id="theme-toggle-icon"></span>
+              <span id="theme-toggle-label">Modo Claro</span>
+            </button>
+            <button class="btn btn-secondary btn-sm" id="btn-refresh-global" type="button">
+              <span class="btn-icon" data-icon="refresh"></span>
+              <span>Sincronizar</span>
+            </button>
+            <button class="btn btn-primary btn-sm" id="btn-new-audit" type="button">
+              <span class="btn-icon" data-icon="upload"></span>
+              <span>Nueva Ingesta</span>
+            </button>
+          </div>
+        </header>
+
+        <main class="main-content" id="main-content"></main>
+      </div>
+    </div>
+
+    <div id="toast-container" class="toast-container" aria-live="polite"></div>
+    <div id="modal-root" class="modal-backdrop hidden" role="dialog" aria-modal="true"></div>
+
+    <script type="module" src="./src/main.js"></script>
+  </body>
+</html>
