@@ -20,10 +20,27 @@ const BACKEND_STATE = {
   viewerActiveDocIndex: null,
   viewerMovementFilter: 'ALL',
   selectedNodeId: null,
+  graphView: {
+    scale: 1,
+    minScale: 0.15,
+    maxScale: 2.2,
+    panX: 0,
+    panY: 0,
+    contentWidth: 1480,
+    contentHeight: 540,
+    needsInitialFit: true,
+    userInteracted: false,
+    isExpanded: false,
+    inspectorCollapsed: false,
+    lastContextKey: null,
+    _suppressClickUntil: 0
+  },
   movementAnalysis: null,
   activeMovementFilter: 'ALL',
   activeWorkflowMovementId: null,
   movementCoveDrafts: {},
+  generatedCovesByMovement: {},
+  coveInheritedFromByMovement: {},
   manualMovementOverrides: {},
   localZeroByteFiles: [],
   expedientesList: [],
@@ -199,8 +216,8 @@ async function reorganizarZipPorMovimientos(srcZipData, analysis, movementFilter
   const includedMovs = movementFilterId === 'ANOMALIES'
     ? []
     : movementFilterId
-    ? allMovements.filter(m => m.id === movementFilterId)
-    : allMovements;
+      ? allMovements.filter(m => m.id === movementFilterId)
+      : allMovements;
 
   for (const mv of includedMovs) {
     if (dictamenBytes) {
@@ -222,7 +239,9 @@ async function reorganizarZipPorMovimientos(srcZipData, analysis, movementFilter
     ];
     badDocs.forEach((b, i) => {
       rejectLines.push(`${i + 1}. ${b.archivo_original} [${b.badgeLabel || 'NO PERTENECE'}]`);
-      rejectLines.push(`   Motivo(s): ${(b.reasons || []).map(r => r.text || r).join(' | ')}`);
+      rejectLines.push(`   ¿Por qué no es aceptado?: ${b.rejectionSummary || (b.reasons || []).map(r => r.text || r).join(' | ')}`);
+      if (b.rejectionAction) rejectLines.push(`   Acción sugerida: ${b.rejectionAction}`);
+      rejectLines.push(`   Motivo(s) técnicos: ${(b.reasons || []).map(r => r.text || r).join(' | ')}`);
       rejectLines.push(`   Ubicación sugerida: ${b.zipPathByMovement || '99_DOCUMENTOS_CON_ERROR_O_NO_PERTENECEN/' + b.archivo_original}`);
       if (b.isLocalOnly) rejectLines.push('   Nota: Archivo de 0 bytes detectado localmente (no contiene bytes válidos).');
       rejectLines.push('');
@@ -243,7 +262,8 @@ async function reorganizarZipPorMovimientos(srcZipData, analysis, movementFilter
       documentos_validos: stats.validDocsCount || 0,
       documentos_en_rojo: stats.badDocsCount || badDocs.length,
       porcentaje_en_rojo: stats.badDocsPct || 0,
-      faltantes_anexo22: stats.phantomMissingCount || 0
+      faltantes_anexo22: stats.phantomMissingCount || 0,
+      calidad_promedio_pct: stats.avgMovementScore ?? 0
     },
     movimientos: includedMovs.map(mv => ({
       id: mv.id,
@@ -256,7 +276,10 @@ async function reorganizarZipPorMovimientos(srcZipData, analysis, movementFilter
       fechas: mv.dateLabel || null,
       materiales_detectados: Array.from(mv.materialTokens || []).slice(0, 12),
       fracciones: Array.from(mv.fracciones || []),
-      total_documentos: mv.docIndices.length
+      total_documentos: mv.docIndices.length,
+      calidad_pct: mv.quality?.score ?? null,
+      nivel_calidad: mv.quality?.tier || null,
+      faltantes_para_100: (mv.quality?.missingItems || []).map(it => `${it.label} (+${it.points}%)`)
     })),
     documentos: (analysis?.docMetaList || []).map(d => ({
       archivo: d.archivo_original,
@@ -267,13 +290,16 @@ async function reorganizarZipPorMovimientos(srcZipData, analysis, movementFilter
       material_detectado: d.materialPreview || null,
       fracciones: d.fracciones || [],
       criterio_asignacion: d.matchSummary || null,
-      en_rojo: Boolean(d.isBad)
+      en_rojo: Boolean(d.isBad),
+      explicacion_rechazo: d.rejectionSummary || null
     })),
     documentos_en_rojo: badDocs.map(b => ({
       archivo: b.archivo_original,
       clasificacion_anomalia: b.badgeLabel || 'NO PERTENECE',
       fecha_detectada: b.detectedDate || null,
       material_detectado: b.materialPreview || null,
+      por_que_no_es_aceptado: b.rejectionSummary || null,
+      accion_sugerida: b.rejectionAction || null,
       motivos: (b.reasons || []).map(r => r.text || r),
       ruta_zip: b.zipPathByMovement
     }))
@@ -354,13 +380,13 @@ async function apiDescargarZipOrdenado(identificador, movementFilterId = null) {
             if (parsedDict && (parsedDict.estructura_ordenada || parsedDict.grafo || parsedDict.identidad)) {
               fallbackGraph = parsedDict.grafo || parsedDict;
             }
-          } catch (_) {}
+          } catch (_) { }
         }
         if (!fallbackGraph && typeof apiObtenerExpedienteDetalle === 'function') {
           try {
             const det = await apiObtenerExpedienteDetalle(identificador);
             fallbackGraph = det?.grafo || null;
-          } catch (_) {}
+          } catch (_) { }
         }
         if (fallbackGraph) {
           analysis = analizarMovimientosYAnomalias(fallbackGraph, { storeInState: false });
@@ -576,6 +602,8 @@ function limpiarExpedienteActual(silent = false) {
     BACKEND_STATE.activeMovementFilter = 'ALL';
     BACKEND_STATE.activeWorkflowMovementId = null;
     BACKEND_STATE.movementCoveDrafts = {};
+    BACKEND_STATE.generatedCovesByMovement = {};
+    BACKEND_STATE.coveInheritedFromByMovement = {};
     BACKEND_STATE.manualMovementOverrides = {};
     BACKEND_STATE.localZeroByteFiles = [];
     BACKEND_STATE.viewerActiveDocIndex = null;
@@ -583,10 +611,28 @@ function limpiarExpedienteActual(silent = false) {
     if (BACKEND_STATE.viewerBlobUrl) {
       try {
         URL.revokeObjectURL(BACKEND_STATE.viewerBlobUrl);
-      } catch (e) {}
+      } catch (e) { }
       BACKEND_STATE.viewerBlobUrl = null;
     }
     BACKEND_STATE.selectedNodeId = null;
+    BACKEND_STATE.graphView = {
+      scale: 1,
+      minScale: 0.15,
+      maxScale: 2.2,
+      panX: 0,
+      panY: 0,
+      contentWidth: 1480,
+      contentHeight: 540,
+      needsInitialFit: true,
+      userInteracted: false,
+      isExpanded: false,
+      inspectorCollapsed: false,
+      lastContextKey: null,
+      _suppressClickUntil: 0
+    };
+    if (document && document.body && document.body.classList) {
+      document.body.classList.remove('overflow-hidden');
+    }
 
     ['wf-movement-context-bar', 'cove-movement-context-bar', 'sat-movement-context-bar', 'mve-movement-context-bar'].forEach(barId => {
       const barEl = document.getElementById(barId);
@@ -1252,7 +1298,7 @@ function _decodificarBytesTexto(u8, encoding = 'utf-8', maxBytes = 600000) {
   if (typeof TextDecoder !== 'undefined') {
     try {
       return new TextDecoder(encoding).decode(slice);
-    } catch (_) {}
+    } catch (_) { }
   }
   let out = '';
   for (let i = 0; i < slice.length; i++) out += String.fromCharCode(slice[i]);
@@ -1467,8 +1513,8 @@ async function _extraerTextoPdfProfundo(u8) {
         const compressedSlice = u8.subarray(startByte, eIdx);
         const ds = new DecompressionStream('deflate');
         const writer = ds.writable.getWriter();
-        writer.write(compressedSlice).catch(() => {});
-        writer.close().catch(() => {});
+        writer.write(compressedSlice).catch(() => { });
+        writer.close().catch(() => { });
         const decompBuf = await new Response(ds.readable).arrayBuffer();
         const decompTxt = _decodificarBytesTexto(new Uint8Array(decompBuf), 'latin1', 200000);
         const ops = [];
@@ -1478,7 +1524,7 @@ async function _extraerTextoPdfProfundo(u8) {
           ops.push(om[1]);
         }
         chunks.push(ops.length > 0 ? ops.join(' ') : decompTxt);
-      } catch (_) {}
+      } catch (_) { }
     }
   }
 
@@ -1516,7 +1562,7 @@ function _extraerRfcsDeTexto(txt) {
   const found = new Set();
   const matches = String(txt || '').toUpperCase().match(/\b([A-ZÑ&]{3,4}\d{6}[A-Z0-9]{3})\b/g) || [];
   matches.forEach(rfc => {
-    if (!GENERIC_RFCS.has(rfc)) found.add(rfc);
+    if (!GENERIC_RFCS.has(rfc) && !/^COVE\d/i.test(rfc)) found.add(rfc);
   });
   return Array.from(found);
 }
@@ -1585,7 +1631,7 @@ async function _sha256HexFromUint8(u8) {
       const buf = await crypto.subtle.digest('SHA-256', copy.buffer);
       return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
     }
-  } catch (_) {}
+  } catch (_) { }
   return '';
 }
 
@@ -1626,6 +1672,98 @@ async function _desempaquetarZipLocal(zipSource, sourceZipName, prefixPath = '',
   }
   return unpacked;
 }
+
+function _extraerCoveDeTextoPdf(pdfText, entry = null) {
+  const rawName = String(entry?.name || '');
+  const txt = String(pdfText || '');
+  const looksLikeCovePdf = /\bCOVE\b|informaci[oó]n de valor y de comercializaci[oó]n|acuse de valor|TOCE\.(IMP|EXP)/i.test(`${rawName}\n${txt}`);
+  if (!looksLikeCovePdf) return null;
+
+  const pick = (re) => {
+    const m = txt.match(re);
+    return m ? String(m[1] || '').trim() : '';
+  };
+
+  const tipoOpRaw = pick(/\b(TOCE\.(?:IMP|EXP))\b/i).toUpperCase();
+  const tipoOperacion = tipoOpRaw || (/EXPORTACI[ÓO]N/i.test(txt) && !/IMPORTACI[ÓO]N/i.test(txt) ? 'TOCE.EXP' : 'TOCE.IMP');
+  const figMatch = txt.match(/Tipo\s*(?:de\s*)?Figura\s*[:|]?\s*([1-4])\b/i);
+  const tipoFigura = figMatch ? figMatch[1] : (tipoOperacion === 'TOCE.EXP' ? '4' : '1');
+  const coveFolio = pick(/(?:Acuse\s*COVE|Folio\s*COVE|Folio\s*Acuse|COVE)\s*[:#]?\s*(COVE[A-Z0-9-]{4,30})/i).toUpperCase();
+  const numeroFactura = pick(/(?:No\.?\s*Factura(?:\s*Original)?|Factura\s*\/\s*UUID|Factura\s*Original)\s*[:#]?\s*([A-Z0-9][A-Z0-9._\/-]{2,45})/i);
+  const fechaExp = normalizarFechaIso(pick(/(?:Fecha\s*(?:de\s*)?Exp(?:edici[oó]n|\.)?)\s*[:#]?\s*([^\n\r]{6,24})/i)) || extraerFechaDeTexto(txt) || '';
+  const moneda = pick(/(?:Moneda(?:\s*\/\s*T\.?C\.?)?|Tipo\s*Moneda)\s*[:#]?\s*([A-Z]{3})\b/i).toUpperCase() || (/\bUSD\b/i.test(txt) ? 'USD' : '');
+  const tcStr = pick(/(?:\bTC\b|Tipo\s*(?:de\s*)?Cambio)\s*[:#]?\s*(\d{1,3}(?:\.\d{1,6})?)/i);
+  const patente = pick(/Patente\s*Aduanal\s*[:#]?\s*(\d{4})\b/i);
+  const correo = pick(/([A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})/i);
+
+  const rfcs = Array.from(new Set((txt.toUpperCase().match(/\b[A-ZÑ&]{3,4}\d{6}[A-Z0-9]{3}\b/g) || []).filter(r => !GENERIC_RFCS.has(r) && !/^COVE\d/i.test(r))));
+  const pedMatch = txt.match(/(?:Pedimento|Ped\.?)\s*[:#]?\s*(?:\d{2}\s+\d{2}\s+\d{4}\s+)?(\d{7})\b/i);
+  const isExpo = tipoOperacion === 'TOCE.EXP';
+  const rfcMx = entry?._hint?.rfcs?.[0] || rfcs[0] || '';
+  const emisorNombre = pick(/(?:Emisor\s*\/\s*Proveedor|Raz[oó]n\s*Social\s*Emisor)\s*[:\n\r]+\s*([^\n\r]{3,90})/i);
+  const destNombre = pick(/(?:Destinatario\s*\/\s*Importador|Raz[oó]n\s*Social\s*Destinatario)\s*[:\n\r]+\s*([^\n\r]{3,90})/i);
+  const emisorId = pick(/(?:Tax\s*ID\s*Emisor|RFC\s*\/\s*Tax\s*ID\s*Emisor)\s*[:#]?\s*([A-Z0-9-]{4,25})/i);
+
+  if (!coveFolio && !numeroFactura && !rfcMx && !emisorNombre && !destNombre) {
+    return null;
+  }
+
+  const base = typeof _createBlankCoveRecord === 'function' ? _createBlankCoveRecord() : {
+    tipoOperacion,
+    tipoFigura,
+    numeroFacturaOriginal: '',
+    fechaExpedicion: '',
+    tipoMoneda: '',
+    tipoCambio: '',
+    correoElectronico: '',
+    observaciones: '',
+    rfcConsulta: [],
+    patenteAduanal: [],
+    factura: { subdivision: '0', certificadoOrigen: '0', numeroExportadorAutorizado: '' },
+    emisor: { tipoIdentificador: '0', identificacion: '', nombre: '', apellidoPaterno: '', apellidoMaterno: '', domicilio: { calle: '', numeroExterior: '', numeroInterior: '', colonia: '', localidad: '', municipio: '', entidadFederativa: '', pais: '', codigoPostal: '' } },
+    destinatario: { tipoIdentificador: '1', identificacion: '', nombre: '', apellidoPaterno: '', apellidoMaterno: '', domicilio: { calle: '', numeroExterior: '', numeroInterior: '', colonia: '', localidad: '', municipio: '', entidadFederativa: '', pais: '', codigoPostal: '' } },
+    mercancias: []
+  };
+
+  base.tipoOperacion = tipoOperacion;
+  base.tipoFigura = tipoFigura;
+  base.numeroFacturaOriginal = numeroFactura || coveFolio || '';
+  base.fechaExpedicion = fechaExp;
+  if (moneda) base.tipoMoneda = moneda;
+  if (tcStr && Number(tcStr) > 0) base.tipoCambio = Number(tcStr);
+  if (patente) base.patenteAduanal = [patente];
+  if (correo) base.correoElectronico = correo;
+
+  if (isExpo) {
+    if (rfcMx) {
+      base.emisor.tipoIdentificador = '1';
+      base.emisor.identificacion = rfcMx;
+    }
+    if (emisorNombre) base.emisor.nombre = emisorNombre;
+    if (emisorId && !base.emisor.identificacion) base.emisor.identificacion = emisorId;
+    if (destNombre) base.destinatario.nombre = destNombre;
+  } else {
+    if (emisorId) base.emisor.identificacion = emisorId;
+    if (emisorNombre) base.emisor.nombre = emisorNombre;
+    if (rfcMx) {
+      base.destinatario.tipoIdentificador = '1';
+      base.destinatario.identificacion = rfcMx;
+    }
+    if (destNombre) base.destinatario.nombre = destNombre;
+  }
+
+  base._isGeneratedCove = true;
+  base._sourceKind = 'COVE_PDF';
+  base._coveFolio = coveFolio || '';
+  base._sourceLabel = rawName ? `Acuse COVE PDF (${rawName})` : 'Acuse COVE PDF';
+  base._sourceRelPath = entry?.relPath || rawName || '';
+  base._sourceName = rawName;
+  base._sourceSha256 = entry?.sha256 || '';
+  base._sourceZip = entry?.sourceZip || '';
+  base._pedimentoHint = entry?._hint?.pedimento || (pedMatch ? pedMatch[1] : '') || '';
+  return base;
+}
+window._extraerCoveDeTextoPdf = _extraerCoveDeTextoPdf;
 
 async function inspeccionarArchivosExpedienteLocal(files) {
   const meta = {
@@ -1767,6 +1905,7 @@ async function inspeccionarArchivosExpedienteLocal(files) {
       }
       e._cachedU8 = u8;
       const pdfExtracted = await _extraerTextoPdfProfundo(u8);
+      e._cachedPdfText = pdfExtracted.text || '';
       enriquecerHintConContenido(hint, pdfExtracted.text, [], pdfExtracted.metaDates);
       if (!hint.primaryDate && pdfExtracted.metaDates.length > 0) {
         hint.primaryDate = pdfExtracted.metaDates[0];
@@ -1974,7 +2113,15 @@ async function inspeccionarArchivosExpedienteLocal(files) {
   }
   meta.m3 = mergedM3;
 
-  // Helper para asociar cada XML COVE/CFDI al archivo SAAI M3 de su mismo movimiento/carpeta
+  // 2B. Detectar Acuses / Comprobantes COVE ya generados en PDF (cuando no vengan como XML)
+  const covePdfList = [];
+  for (const e of entries) {
+    if (e._hint?.extension !== '.pdf' || e._hint?.isCorrupt) continue;
+    const pdfRec = _extraerCoveDeTextoPdf(e._cachedPdfText || '', e);
+    if (pdfRec) covePdfList.push(pdfRec);
+  }
+
+  // Helper para asociar cada XML COVE/CFDI/PDF al archivo SAAI M3 de su mismo movimiento/carpeta
   const _buscarM3ParaRecurso = (resObj) => {
     if (meta.m3List.length === 0) return mergedM3;
     if (meta.m3List.length === 1) return meta.m3List[0];
@@ -2000,10 +2147,24 @@ async function inspeccionarArchivosExpedienteLocal(files) {
     return mergedM3;
   };
 
-  // 3. Consolidar coveList completa del expediente
+  // 3. Consolidar coveList multi-fuente sin descartar otros movimientos (COVE XML -> COVE PDF -> CFDI -> SAAI M3)
+  const combinedCoveList = [];
+  const coveredScopeKeys = new Set();
+  const _scopeKeysForObj = (obj) => {
+    const keys = [];
+    const ped = String(obj?._pedimentoHint || obj?.pedimento || '').trim();
+    if (ped) keys.push(`ped:${ped}`);
+    const segs = _extraerSegmentosCarpetaSinNormativas(String(obj?._sourceRelPath || obj?.relPath || '').replace(/::/g, '/'));
+    if (segs[0]) keys.push(`dir:${String(segs[0]).toLowerCase()}`);
+    const inv = String(obj?.numeroFacturaOriginal || obj?._coveFolio || '').trim().toUpperCase();
+    if (inv) keys.push(`inv:${inv}`);
+    return keys;
+  };
+  const _isScopeCovered = (obj) => _scopeKeysForObj(obj).some(k => coveredScopeKeys.has(k));
+  const _markScopeCovered = (obj) => _scopeKeysForObj(obj).forEach(k => coveredScopeKeys.add(k));
+
   if (coveXmlList.length > 0) {
-    meta.sourceLabel = `XML COVE oficial (${coveXmlList.length})`;
-    meta.coveList = coveXmlList.map((cRec, idx) => {
+    coveXmlList.forEach((cRec, idx) => {
       const m3Match = _buscarM3ParaRecurso(cRec);
       const key = String(cRec.numeroFacturaOriginal || '').toUpperCase();
       const matchedCfdi = cfdiList.find(
@@ -2023,17 +2184,33 @@ async function inspeccionarArchivosExpedienteLocal(files) {
           else if (tcNum > 0) m.valorDolares = (Number(m.valorTotal) / tcNum).toFixed(4);
         }
       });
+      cRec._isGeneratedCove = true;
+      cRec._sourceKind = 'COVE_XML';
       cRec._satCfdi = matchedCfdi?.satCfdi || null;
-      cRec._coveFolio = m3Match?.facturas505?.[idx]?.folio || m3Match?.facturas505?.[0]?.folio || '';
+      cRec._coveFolio = m3Match?.facturas505?.[idx]?.folio || m3Match?.facturas505?.[0]?.folio || cRec._coveFolio || '';
       cRec._pedimentoHint = cRec._pedimentoHint || m3Match?.pedimento || '';
-      return cRec;
+      combinedCoveList.push(cRec);
+      _markScopeCovered(cRec);
     });
-  } else if (cfdiList.length > 0) {
-    meta.sourceLabel = `CFDI XML + SAAI M3 (${cfdiList.length})`;
+  }
+
+  covePdfList.forEach((pRec) => {
+    if (_isScopeCovered(pRec)) return;
+    const m3Match = _buscarM3ParaRecurso(pRec);
+    if (m3Match) _enriquecerCoveConM3(pRec, m3Match, m3Match.facturas505?.[0]);
+    pRec._isGeneratedCove = true;
+    pRec._sourceKind = 'COVE_PDF';
+    combinedCoveList.push(pRec);
+    _markScopeCovered(pRec);
+  });
+
+  if (cfdiList.length > 0) {
     const used505ByM3 = new Map();
-    meta.coveList = cfdiList.map((cfdiRes, idx) => {
+    cfdiList.forEach((cfdiRes, idx) => {
+      if (_isScopeCovered(cfdiRes.cove)) return;
       const cRec = JSON.parse(JSON.stringify(cfdiRes.cove));
       cRec._satCfdi = cfdiRes.satCfdi || null;
+      cRec._sourceKind = 'CFDI_XML';
       const m3Match = _buscarM3ParaRecurso(cRec);
       if (m3Match && m3Match.facturas505.length > 0) {
         const usedSet = used505ByM3.get(m3Match) || new Set();
@@ -2049,80 +2226,97 @@ async function inspeccionarArchivosExpedienteLocal(files) {
         cRec._coveFolio = facMatch?.folio || '';
         cRec._pedimentoHint = cRec._pedimentoHint || m3Match.pedimento || '';
       }
-      return cRec;
+      combinedCoveList.push(cRec);
+      _markScopeCovered(cRec);
     });
-  } else if (meta.m3List.length > 0) {
-    const m3ConFacturas = meta.m3List.filter(m => (m.facturas505 || []).length > 0);
-    const totalFacs = m3ConFacturas.reduce((acc, m) => acc + m.facturas505.length, 0);
-    meta.sourceLabel = `SAAI M3 Reg. 505 (${totalFacs})`;
-    meta.coveList = [];
-    m3ConFacturas.forEach((m3Item) => {
-      m3Item.facturas505.forEach((fac, idx) => {
-        const blank = typeof _createBlankCoveRecord === 'function' ? _createBlankCoveRecord() : {
-          tipoOperacion: m3Item.tipoOperacion || 'TOCE.IMP',
-          tipoFigura: m3Item.tipoOperacion === 'TOCE.EXP' ? '4' : '1',
-          numeroFacturaOriginal: '',
-          fechaExpedicion: '',
-          tipoMoneda: '',
-          tipoCambio: '',
-          correoElectronico: '',
-          observaciones: '',
-          rfcConsulta: [],
-          patenteAduanal: [],
-          factura: { subdivision: '0', certificadoOrigen: '0', numeroExportadorAutorizado: '' },
-          emisor: { tipoIdentificador: '0', identificacion: '', nombre: '', apellidoPaterno: '', apellidoMaterno: '', domicilio: {} },
-          destinatario: { tipoIdentificador: '1', identificacion: '', nombre: '', apellidoPaterno: '', apellidoMaterno: '', domicilio: {} },
-          mercancias: []
-        };
-        blank.tipoOperacion = m3Item.tipoOperacion || 'TOCE.IMP';
-        blank.tipoFigura = blank.tipoOperacion === 'TOCE.EXP' ? '4' : '1';
-        blank.numeroFacturaOriginal = fac.folio || (m3Item.pedimento ? `PED-${m3Item.pedimento}` : '');
-        blank.fechaExpedicion = fac.fecha || m3Item.fecha506 || '';
-        blank.tipoMoneda = fac.moneda || 'USD';
-        blank.tipoCambio = m3Item.tipoCambio > 0 ? m3Item.tipoCambio : '';
-        blank.patenteAduanal = m3Item.patente ? [m3Item.patente] : [];
-        blank._coveFolio = fac.folio || '';
-        blank._sourceLabel = `SAAI M3 (${m3Item.pedimento || fac.folio || idx + 1})`;
-        blank._sourceRelPath = m3Item.relPath || m3Item.name || '';
-        blank._sourceName = m3Item.name || '';
-        blank._sourceSha256 = m3Item.sha256 || '';
-        blank._sourceZip = m3Item.sourceZip || '';
-        blank._pedimentoHint = m3Item.pedimento || '';
-        _enriquecerCoveConM3(blank, m3Item, fac);
+  }
 
-        if (m3Item.facturas505.length === 1 && m3Item.partidas551.length > 0) {
-          blank.mercancias = m3Item.partidas551.map(pt => {
-            const mon = blank.tipoMoneda || 'USD';
-            const tc = Number(blank.tipoCambio) || 0;
-            const valTot = mon === 'MXN' ? pt.valorComercialMxn : pt.valorDolares;
-            const unit = pt.cantidad > 0 ? valTot / pt.cantidad : valTot;
-            return {
-              descripcionGenerica: pt.descripcion || `FRACCION ${pt.fraccion}`,
-              claveUnidadMedida: pt.unidad || '06',
-              tipoMoneda: mon,
-              cantidad: String(pt.cantidad || 1),
-              valorUnitario: Number(unit || 0).toFixed(6),
-              valorTotal: Number(valTot || 0).toFixed(6),
-              valorDolares: Number(pt.valorDolares || (tc > 0 ? valTot / tc : valTot)).toFixed(4),
-              descripcionesEspecificas: []
-            };
-          });
-        } else if (fac.valorDolares > 0 || fac.valorMoneda > 0) {
-          const valTot = fac.valorMoneda || fac.valorDolares;
-          blank.mercancias = [{
-            descripcionGenerica: m3Item.partidas551[0]?.descripcion || `OPERACION ${m3Item.cvePedimento || 'ADUANAL'} (${fac.folio || ''})`.trim(),
-            claveUnidadMedida: m3Item.partidas551[0]?.unidad || '06',
-            tipoMoneda: blank.tipoMoneda || 'USD',
-            cantidad: '1',
-            valorUnitario: Number(valTot).toFixed(6),
-            valorTotal: Number(valTot).toFixed(6),
-            valorDolares: Number(fac.valorDolares || valTot).toFixed(4),
+  const m3ConFacturas = meta.m3List.filter(m => (m.facturas505 || []).length > 0);
+  m3ConFacturas.forEach((m3Item) => {
+    const itemScope = { pedimento: m3Item.pedimento, relPath: m3Item.relPath };
+    if (_isScopeCovered(itemScope)) return;
+    m3Item.facturas505.forEach((fac, idx) => {
+      const blank = typeof _createBlankCoveRecord === 'function' ? _createBlankCoveRecord() : {
+        tipoOperacion: m3Item.tipoOperacion || 'TOCE.IMP',
+        tipoFigura: m3Item.tipoOperacion === 'TOCE.EXP' ? '4' : '1',
+        numeroFacturaOriginal: '',
+        fechaExpedicion: '',
+        tipoMoneda: '',
+        tipoCambio: '',
+        correoElectronico: '',
+        observaciones: '',
+        rfcConsulta: [],
+        patenteAduanal: [],
+        factura: { subdivision: '0', certificadoOrigen: '0', numeroExportadorAutorizado: '' },
+        emisor: { tipoIdentificador: '0', identificacion: '', nombre: '', apellidoPaterno: '', apellidoMaterno: '', domicilio: {} },
+        destinatario: { tipoIdentificador: '1', identificacion: '', nombre: '', apellidoPaterno: '', apellidoMaterno: '', domicilio: {} },
+        mercancias: []
+      };
+      blank.tipoOperacion = m3Item.tipoOperacion || 'TOCE.IMP';
+      blank.tipoFigura = blank.tipoOperacion === 'TOCE.EXP' ? '4' : '1';
+      blank.numeroFacturaOriginal = fac.folio || (m3Item.pedimento ? `PED-${m3Item.pedimento}` : '');
+      blank.fechaExpedicion = fac.fecha || m3Item.fecha506 || '';
+      blank.tipoMoneda = fac.moneda || 'USD';
+      blank.tipoCambio = m3Item.tipoCambio > 0 ? m3Item.tipoCambio : '';
+      blank.patenteAduanal = m3Item.patente ? [m3Item.patente] : [];
+      blank._coveFolio = fac.folio || '';
+      blank._sourceKind = 'SAAI_M3';
+      blank._sourceLabel = `SAAI M3 (${m3Item.pedimento || fac.folio || idx + 1})`;
+      blank._sourceRelPath = m3Item.relPath || m3Item.name || '';
+      blank._sourceName = m3Item.name || '';
+      blank._sourceSha256 = m3Item.sha256 || '';
+      blank._sourceZip = m3Item.sourceZip || '';
+      blank._pedimentoHint = m3Item.pedimento || '';
+      _enriquecerCoveConM3(blank, m3Item, fac);
+
+      if (m3Item.facturas505.length === 1 && m3Item.partidas551.length > 0) {
+        blank.mercancias = m3Item.partidas551.map(pt => {
+          const mon = blank.tipoMoneda || 'USD';
+          const tc = Number(blank.tipoCambio) || 0;
+          const valTot = mon === 'MXN' ? pt.valorComercialMxn : pt.valorDolares;
+          const unit = pt.cantidad > 0 ? valTot / pt.cantidad : valTot;
+          return {
+            descripcionGenerica: pt.descripcion || `FRACCION ${pt.fraccion}`,
+            claveUnidadMedida: pt.unidad || '06',
+            tipoMoneda: mon,
+            cantidad: String(pt.cantidad || 1),
+            valorUnitario: Number(unit || 0).toFixed(6),
+            valorTotal: Number(valTot || 0).toFixed(6),
+            valorDolares: Number(pt.valorDolares || (tc > 0 ? valTot / tc : valTot)).toFixed(4),
             descripcionesEspecificas: []
-          }];
-        }
-        meta.coveList.push(blank);
-      });
+          };
+        });
+      } else if (fac.valorDolares > 0 || fac.valorMoneda > 0) {
+        const valTot = fac.valorMoneda || fac.valorDolares;
+        blank.mercancias = [{
+          descripcionGenerica: m3Item.partidas551[0]?.descripcion || `OPERACION ${m3Item.cvePedimento || 'ADUANAL'} (${fac.folio || ''})`.trim(),
+          claveUnidadMedida: m3Item.partidas551[0]?.unidad || '06',
+          tipoMoneda: blank.tipoMoneda || 'USD',
+          cantidad: '1',
+          valorUnitario: Number(valTot).toFixed(6),
+          valorTotal: Number(valTot).toFixed(6),
+          valorDolares: Number(fac.valorDolares || valTot).toFixed(4),
+          descripcionesEspecificas: []
+        }];
+      }
+      combinedCoveList.push(blank);
     });
+  });
+
+  meta.coveList = combinedCoveList;
+  const srcKinds = new Set(combinedCoveList.map(c => c._sourceKind).filter(Boolean));
+  if (combinedCoveList.length === 0) {
+    meta.sourceLabel = '';
+  } else if (srcKinds.size === 1 && srcKinds.has('COVE_XML')) {
+    meta.sourceLabel = `XML COVE oficial (${combinedCoveList.length})`;
+  } else if (srcKinds.size === 1 && srcKinds.has('COVE_PDF')) {
+    meta.sourceLabel = `Acuse COVE PDF (${combinedCoveList.length})`;
+  } else if (srcKinds.size === 1 && srcKinds.has('CFDI_XML')) {
+    meta.sourceLabel = `CFDI XML + SAAI M3 (${combinedCoveList.length})`;
+  } else if (srcKinds.size === 1 && srcKinds.has('SAAI_M3')) {
+    meta.sourceLabel = `SAAI M3 Reg. 505 (${combinedCoveList.length})`;
+  } else {
+    meta.sourceLabel = `Multi-fuente COVE/CFDI/M3 (${combinedCoveList.length})`;
   }
 
   // 4. Resolver fecha global del expediente
@@ -2204,6 +2398,213 @@ function _finalizarPerfilMovimiento(mv) {
   mv.materialTokens = new Set(topMat.slice(0, 30));
   mv.materialSummary = topMat.slice(0, 4).join(' · ');
   return mv;
+}
+
+function _construirExplicacionRechazo(reasons = [], ctx = {}) {
+  const list = Array.isArray(reasons) ? reasons : [];
+  if (list.length === 0) {
+    return {
+      rejectionSummary: 'No se acepta porque presenta inconsistencias respecto a los documentos válidos del expediente.',
+      rejectionAction: 'Ábrelo para revisar si corresponde al movimiento o debe descartarse.'
+    };
+  }
+
+  const totalMovs = Number(ctx.totalMovements || 1);
+  const extLabel = ctx.docExt ? `.${String(ctx.docExt).replace(/^\./, '').toUpperCase()}` : 'desconocido';
+  const confLabel = Number.isFinite(Number(ctx.confPct)) ? `${Number(ctx.confPct).toFixed(0)}%` : 'baja';
+  const rfcLabel = ctx.rfcs?.[0] || 'distinto';
+  const datePart = ctx.docDateStr ? ` (${ctx.docDateStr})` : '';
+  const matPart = ctx.docMatPreview ? ` (${ctx.docMatPreview})` : '';
+
+  const messages = [];
+  const actions = [];
+
+  list.forEach(r => {
+    const code = r?.code || '';
+    const detail = r?.text || String(r || '');
+    if (code === 'ARCHIVO_DANADO') {
+      messages.push('No se acepta porque el archivo está vacío (0 KB) o dañado y no se puede leer su contenido.');
+      actions.push('Solicita o genera nuevamente el archivo íntegro y súbelo otra vez.');
+    } else if (code === 'FORMATO_NO_ADUANAL') {
+      messages.push(`No se acepta porque el formato (${extLabel}) no corresponde a un documento aduanal válido (PDF, XML, M3 o soporte).`);
+      actions.push('Retira el archivo o sustitúyelo por el documento oficial en PDF/XML.');
+    } else if (code === 'XML_AJENO') {
+      messages.push('No se acepta porque el XML no tiene estructura fiscal ni aduanal válida (no es CFDI, COVE ni eDocument).');
+      actions.push('Verifica que sea el XML timbrado de CFDI o el acuse XML de VUCEM.');
+    } else if (code === 'NO_CLASIFICADO') {
+      messages.push(`No se acepta porque su contenido no coincide con ningún documento aduanal reconocible (${confLabel} confianza).`);
+      actions.push('Ábrelo para confirmar que sea legible y corresponda a esta operación.');
+    } else if (code === 'RFC_DISTINTO') {
+      messages.push(`No se acepta porque el RFC encontrado (${rfcLabel}) no coincide con los importadores/exportadores de este expediente.`);
+      actions.push('Confirma si pertenece a otro cliente u operación antes de incluirlo.');
+    } else if (code === 'ALERTA_CRITICA') {
+      messages.push(`No se acepta por error crítico de validación Anexo 22: ${detail.replace(/\.$/, '')}.`);
+      actions.push('Revisa la alerta detectada y corrige el documento antes del despacho.');
+    } else if (code === 'FECHA_MATERIAL_FUERA') {
+      messages.push(`No se acepta porque la fecha${datePart} y/o material${matPart} no coinciden con los movimientos activos del lote.`);
+      actions.push('Verifica si se mezcló de otro embarque o asígnalo manualmente al movimiento correcto.');
+    } else if (code === 'SIN_VINCULO') {
+      messages.push(`No se acepta automáticamente porque no contiene pedimento, RFC, fecha ni material que lo relacione con ninguno de los ${totalMovs} movimiento(s).`);
+      actions.push('Revísalo con el botón Abrir y asígnalo manualmente si sí pertenece.');
+    } else if (code === 'MANUAL_ROJO') {
+      messages.push('No se acepta porque fue marcado manualmente como documento erróneo o ajeno al expediente.');
+      actions.push('Puedes reasignarlo a un movimiento desde el selector si decides conservarlo.');
+    } else {
+      messages.push(`No se acepta: ${detail}`);
+      actions.push('Revisa el contenido del archivo y decide si pertenece al movimiento.');
+    }
+  });
+
+  const uniqueMsgs = [...new Set(messages)];
+  let rejectionSummary = uniqueMsgs[0] || '';
+  if (uniqueMsgs.length > 1) {
+    const secondary = uniqueMsgs.slice(1).map(m => m.replace(/^No se acepta\s*(porque|por|automáticamente)?[:\s]*/i, '').trim());
+    const combined = `${rejectionSummary} Además, ${secondary.join('; ')}`;
+    rejectionSummary = combined.length <= 240 ? combined : `${combined.slice(0, 237)}...`;
+  }
+  const rejectionAction = [...new Set(actions)][0] || 'Revisa el archivo antes de incluirlo en el movimiento.';
+  return { rejectionSummary, rejectionAction };
+}
+
+function evaluarCalidadMovimiento(mv, analysis, graph) {
+  if (!mv) return null;
+  const estructura = Array.isArray(graph?.estructura_ordenada) ? graph.estructura_ordenada : [];
+  const nodes = Array.isArray(graph?.nodes) ? graph.nodes : [];
+  const docMetaByIndex = analysis?.docMetaByIndex || {};
+  const validIndices = (mv.docIndices || []).filter(idx => {
+    const meta = docMetaByIndex[idx];
+    return meta ? !meta.isBad : Boolean(estructura[idx]);
+  });
+
+  const docs = validIndices
+    .map(idx => ({ idx, doc: estructura[idx] || {}, meta: docMetaByIndex[idx] || {} }))
+    .filter(item => item.doc || item.meta);
+
+  const hasDocMatching = (folderName, regex) => docs.some(({ doc, meta }) => {
+    const folder = String(meta.carpeta_normativa || doc.carpeta_normativa || '');
+    const cls = String(doc.clase_documento || meta.clase_documento || '');
+    const fname = String(doc.archivo_original || meta.archivo_original || '');
+    return folder === folderName || regex.test(cls) || regex.test(fname);
+  });
+
+  const genCove = BACKEND_STATE.generatedCovesByMovement?.[mv.id] || null;
+  const hasGeneratedCove = Boolean(
+    genCove && genCove.cove && (genCove.updatedByUser || genCove.isOfficial || /COVE/i.test(String(genCove.sourceLabel || '')))
+  );
+
+  const pillars = [
+    {
+      key: 'pedimento',
+      shortLabel: 'Pedimento / M3',
+      label: 'Pedimento o archivo SAAI M3',
+      points: 25,
+      present: hasDocMatching('01_Pedimento_y_Despacho_SAAI', /(PEDIMENTO|SAAI|M3|SIMPLIFICADO|ACUSE_PAGO)/i)
+    },
+    {
+      key: 'factura',
+      shortLabel: 'Factura / CFDI',
+      label: 'Factura comercial o CFDI XML/PDF',
+      points: 25,
+      present: hasDocMatching('02_Valor_Comercial_y_CFDI', /(FACTURA|CFDI|INVOICE|PROFORMA|COMERCIAL)/i)
+    },
+    {
+      key: 'cove',
+      shortLabel: hasGeneratedCove ? 'COVE (en sesión)' : 'COVE / eDoc',
+      label: 'COVE o Acuse VUCEM / eDocument (o generarlo en Paso 2)',
+      points: 20,
+      present: hasDocMatching('03_Declaraciones_VUCEM_COVE_y_eDoc', /(COVE|EDOC|VUCEM|ACUSE)/i) || hasGeneratedCove
+    },
+    {
+      key: 'transporte',
+      shortLabel: 'Transporte / Packing',
+      label: 'Packing List, BL, Guía aérea o Carta Porte',
+      points: 15,
+      present: hasDocMatching('04_Transporte_Logistica_y_Empaque', /(PACKING|EMPAQUE|BL|BILL_OF_LADING|GUIA|AWB|CARTA_PORTE|TRANSPORTE|CONOCIMIENTO)/i)
+    },
+    {
+      key: 'valoracion',
+      shortLabel: 'MVE / Valoración',
+      label: 'Manifestación de Valor (MVE), Hoja de Cálculo, Origen o Cuenta de Gastos',
+      points: 15,
+      present: hasDocMatching('05_Valoracion_Art59_Origen_y_Calidad', /(MVE|MANIFESTACION|HOJA_CALCULO|VALOR|ORIGEN|TMEC|CERTIFICADO|CUENTA_GASTOS|COMPROBANTE_PAGO|TRANSFERENCIA)/i)
+    }
+  ];
+
+  const presentPillars = [];
+  const missingItems = [];
+  let rawScore = 0;
+
+  pillars.forEach(p => {
+    if (p.present) {
+      rawScore += p.points;
+      presentPillars.push(p.shortLabel);
+    } else {
+      missingItems.push({ key: p.key, label: p.label, points: p.points });
+    }
+  });
+
+  // Penalización por alertas Anexo 22 sobre documentos asignados al movimiento
+  let alertedDocsCount = 0;
+  docs.forEach(({ idx, doc, meta }) => {
+    const targetSha = String(doc.sha256 || meta.sha256 || '').trim().toLowerCase();
+    const targetBase = String(doc.archivo_original || '').split('/').pop().toLowerCase();
+    const matchedNode = nodes.find(n => {
+      if (!n || n.format === 'FALTANTE') return false;
+      const nSha = String(n.lineage?.sha256 || '').trim().toLowerCase();
+      if (targetSha && nSha && nSha === targetSha) return true;
+      const nBase = String(n.lineage?.archivoOrigen || '').split('/').pop().toLowerCase();
+      if (targetBase && nBase && nBase === targetBase) return true;
+      return false;
+    }) || (nodes[doc.index] && nodes[doc.index].format !== 'FALTANTE' ? nodes[doc.index] : null);
+
+    if (matchedNode && (matchedNode.status === 'danger' || (matchedNode.audit?.alertas?.length || 0) > 0)) {
+      alertedDocsCount++;
+    }
+  });
+
+  const alertPenalty = Math.min(rawScore, Math.min(10, alertedDocsCount * 5));
+  const score = Math.max(0, Math.min(100, rawScore - alertPenalty));
+  if (alertPenalty > 0) {
+    missingItems.push({
+      key: 'alertas',
+      label: `Corregir ${alertedDocsCount} documento(s) con alerta de auditoría Anexo 22`,
+      points: alertPenalty
+    });
+  }
+
+  let tier = 'Incompleto';
+  let tierColor = 'rose';
+  if (score === 100) {
+    tier = 'Completo';
+    tierColor = 'emerald';
+  } else if (score >= 90) {
+    tier = 'Excelente';
+    tierColor = 'emerald';
+  } else if (score >= 75) {
+    tier = 'Bueno';
+    tierColor = 'sky';
+  } else if (score >= 50) {
+    tier = 'Regular';
+    tierColor = 'amber';
+  }
+
+  const missingTotalPct = Math.max(0, 100 - score);
+  const summaryText = score === 100
+    ? '100% · Completo (todos los documentos clave presentes y sin alertas)'
+    : `${score}% (${tier}) · Falta ${missingTotalPct}%: ${missingItems.map(m => `${m.label} (+${m.points}%)`).join('; ')}`;
+
+  return {
+    score,
+    maxScore: 100,
+    tier,
+    tierColor,
+    docCount: docs.length,
+    presentPillars,
+    missingItems,
+    missingTotalPct,
+    isComplete: score === 100,
+    summaryText
+  };
 }
 
 function analizarMovimientosYAnomalias(data, options = {}) {
@@ -2685,20 +3086,20 @@ function analizarMovimientosYAnomalias(data, options = {}) {
     }
     if (hint?.isForeignExtension || (docExt && !_esExtensionAduanalValida(docExt))) {
       reasons.push({
-        code: 'NO_PERTENECE',
+        code: 'FORMATO_NO_ADUANAL',
         text: `Formato no aduanal o archivo ajeno al expediente (${docExt || 'sin extensión'})`
       });
     }
     if (hint?.isUnrelatedXml) {
       reasons.push({
-        code: 'NO_PERTENECE',
+        code: 'XML_AJENO',
         text: 'XML sin nodos fiscales/VUCEM (no corresponde a CFDI, COVE ni eDocument)'
       });
     }
     const confPct = Number(doc.confianza_pct ?? 100);
     if (confPct < 55 || /^(DESCONOCIDO|NO_CLASIFICADO|OTRO|AJENO)$/i.test(String(doc.clase_documento || ''))) {
       reasons.push({
-        code: 'NO_PERTENECE',
+        code: 'NO_CLASIFICADO',
         text: `Contenido no clasificado como documento aduanal válido (${confPct.toFixed(1)}% confianza ML)`
       });
     }
@@ -2710,7 +3111,7 @@ function analizarMovimientosYAnomalias(data, options = {}) {
       const hasMatchingRfc = hint.rfcs.some(r => knownMovementRfcs.has(String(r).toUpperCase()));
       if (!hasMatchingRfc) {
         reasons.push({
-          code: 'NO_PERTENECE',
+          code: 'RFC_DISTINTO',
           text: `RFC detectado (${hint.rfcs[0]}) no pertenece a los importadores/exportadores del expediente`
         });
       }
@@ -2743,7 +3144,7 @@ function analizarMovimientosYAnomalias(data, options = {}) {
     if (reasons.length === 0 && !anyExactAnchor && maxMatOverlap === 0) {
       if (docDateStr && anyMovHasDates && bestMinDayDiff !== Infinity && bestMinDayDiff > 90) {
         reasons.push({
-          code: 'NO_PERTENECE',
+          code: 'FECHA_MATERIAL_FUERA',
           text: `Fecha detectada (${docDateStr}) fuera de rango (${bestMinDayDiff} días de diferencia) y sin coincidencia de material${docMatPreview ? ' (' + docMatPreview + ')' : ''}`
         });
       } else if (
@@ -2755,7 +3156,7 @@ function analizarMovimientosYAnomalias(data, options = {}) {
         bestMinDayDiff > 30
       ) {
         reasons.push({
-          code: 'NO_PERTENECE',
+          code: 'FECHA_MATERIAL_FUERA',
           text: `Material (${docMatPreview}) y fecha (${docDateStr}) no coinciden con los movimientos del lote`
         });
       }
@@ -2771,7 +3172,7 @@ function analizarMovimientosYAnomalias(data, options = {}) {
       isBad = true;
       badgeLabel = 'NO PERTENECE';
       if (reasons.length === 0) {
-        reasons.push({ code: 'NO_PERTENECE', text: 'Marcado manualmente como documento ajeno o con error' });
+        reasons.push({ code: 'MANUAL_ROJO', text: 'Marcado manualmente como documento ajeno o con error' });
       }
     } else if (overrideId && movements.some(mv => mv.id === overrideId)) {
       assignedMov = movements.find(mv => mv.id === overrideId);
@@ -2792,7 +3193,7 @@ function analizarMovimientosYAnomalias(data, options = {}) {
       if (docDateStr) detailParts.push(`fecha ${docDateStr}`);
       if (docMatPreview) detailParts.push(`material ${docMatPreview}`);
       reasons.push({
-        code: 'NO_PERTENECE',
+        code: 'SIN_VINCULO',
         text: `Sin vínculo claro con ninguno de los ${movements.length} movimientos${detailParts.length ? ' (' + detailParts.join(' · ') + ')' : ''}; revísalo o asígnalo manualmente`
       });
     }
@@ -2801,8 +3202,22 @@ function analizarMovimientosYAnomalias(data, options = {}) {
       const codes = reasons.map(r => r.code);
       if (codes.includes('ARCHIVO_DANADO')) badgeLabel = 'ARCHIVO DAÑADO';
       else if (codes.includes('ALERTA_CRITICA')) badgeLabel = 'ERROR CRÍTICO';
+      else if (codes.includes('FORMATO_NO_ADUANAL')) badgeLabel = 'FORMATO INVÁLIDO';
+      else if (codes.includes('RFC_DISTINTO')) badgeLabel = 'RFC DISTINTO';
+      else if (codes.includes('XML_AJENO')) badgeLabel = 'XML AJENO';
       else badgeLabel = 'NO PERTENECE';
     }
+
+    const rejectionInfo = isBad
+      ? _construirExplicacionRechazo(reasons, {
+          docExt,
+          confPct,
+          rfcs: hint?.rfcs || [],
+          docDateStr,
+          docMatPreview,
+          totalMovements: movements.length
+        })
+      : { rejectionSummary: '', rejectionAction: '' };
 
     let effectiveCarpetaNormativa = doc.carpeta_normativa;
     let folderAdjustedNote = '';
@@ -2827,7 +3242,7 @@ function analizarMovimientosYAnomalias(data, options = {}) {
     }
 
     const matchSummary = isBad
-      ? (reasons[0]?.text || 'No pertenece')
+      ? (rejectionInfo.rejectionSummary || reasons[0]?.text || 'No pertenece')
       : (matchSignals.length > 0 ? matchSignals.join(' · ') : assignedMov.title);
 
     const metaItem = {
@@ -2848,6 +3263,8 @@ function analizarMovimientosYAnomalias(data, options = {}) {
       isBad,
       badgeLabel,
       reasons,
+      rejectionSummary: rejectionInfo.rejectionSummary,
+      rejectionAction: rejectionInfo.rejectionAction,
       detectedDate: docDateStr,
       materialPreview: docMatPreview,
       fracciones: hint?.fracciones || [],
@@ -2862,6 +3279,8 @@ function analizarMovimientosYAnomalias(data, options = {}) {
   movements.forEach(_finalizarPerfilMovimiento);
 
   zeroFiles.forEach((zf, zIdx) => {
+    const zeroReasons = [{ code: 'ARCHIVO_DANADO', text: zf.reason || 'Archivo vacío (0 bytes) o dañado' }];
+    const zeroRejection = _construirExplicacionRechazo(zeroReasons, { isZeroByte: true });
     const metaZero = {
       docKey: `ZERO::${zIdx}::${zf.archivo_original}`,
       docIndex: -1,
@@ -2877,11 +3296,13 @@ function analizarMovimientosYAnomalias(data, options = {}) {
       movementColor: 'rose',
       isBad: true,
       badgeLabel: 'ARCHIVO DAÑADO',
-      reasons: [{ code: 'ARCHIVO_DANADO', text: zf.reason || 'Archivo vacío (0 bytes) o dañado' }],
+      reasons: zeroReasons,
+      rejectionSummary: zeroRejection.rejectionSummary,
+      rejectionAction: zeroRejection.rejectionAction,
       detectedDate: '',
       materialPreview: '',
       fracciones: [],
-      matchSummary: 'Archivo vacío (0 bytes)',
+      matchSummary: zeroRejection.rejectionSummary,
       isLocalOnly: true
     };
     docMetaList.push(metaZero);
@@ -2906,9 +3327,17 @@ function analizarMovimientosYAnomalias(data, options = {}) {
       validDocsCount,
       badDocsCount,
       badDocsPct,
-      phantomMissingCount
+      phantomMissingCount,
+      avgMovementScore: 0
     }
   };
+
+  movements.forEach(mv => {
+    mv.quality = evaluarCalidadMovimiento(mv, analysis, graph);
+  });
+  analysis.stats.avgMovementScore = movements.length > 0
+    ? Math.round(movements.reduce((acc, mv) => acc + (mv.quality?.score ?? 0), 0) / movements.length)
+    : 0;
 
   if (storeInState) {
     BACKEND_STATE.movementAnalysis = analysis;
@@ -3259,22 +3688,22 @@ function renderVisorMovimientoBar() {
 
   bar.classList.remove('hidden');
   bar.innerHTML = `
-    <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+    <div class="flex flex-col gap-2.5">
       <div class="flex flex-wrap items-center gap-1.5">
-        <span class="text-[10px] font-bold uppercase tracking-wider text-slate-400 mr-1">Movimiento:</span>
+        <span class="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-gray-400 mr-1">Movimiento:</span>
         ${tabBtn('ALL', 'Todos', estructura.length)}
-        ${movements.map(mv => tabBtn(mv.id, `${mv.shortLabel}${mv.pedimento ? ' · ' + mv.pedimento : ''}`, mv.docIndices.length)).join('')}
+        ${movements.map(mv => tabBtn(mv.id, `${mv.shortLabel}${mv.pedimento ? ' · Ped. ' + mv.pedimento : ''}`, mv.docIndices.length)).join('')}
         ${badCount > 0 ? tabBtn('ANOMALIES', 'En rojo', badCount) : ''}
       </div>
-      <div class="flex items-center gap-2 min-w-0">
-        <button type="button" onclick="navegarVisorArchivo(-1)" ${items.length <= 1 ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-gray-700 bg-slate-50 dark:bg-gray-800 hover:border-blue-400 text-xs font-bold text-slate-700 dark:text-gray-200 disabled:opacity-40 cursor-pointer shrink-0" title="Archivo anterior (←)">
+      <div class="flex items-center gap-2 min-w-0 w-full">
+        <button type="button" onclick="navegarVisorArchivo(-1)" ${items.length <= 1 ? 'disabled' : ''} class="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-gray-700 bg-slate-50 dark:bg-gray-800 hover:border-blue-400 text-xs font-bold text-slate-700 dark:text-gray-200 disabled:opacity-40 cursor-pointer shrink-0" title="Archivo anterior (←)">
           <i class="fa-solid fa-chevron-left"></i>
         </button>
-        <select id="fv-file-select" onchange="abrirArchivoExpediente(Number(this.value))" class="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-gray-700 bg-white dark:bg-gray-900 text-xs font-mono text-slate-800 dark:text-gray-100 max-w-xs sm:max-w-sm truncate">
+        <select id="fv-file-select" onchange="abrirArchivoExpediente(Number(this.value))" class="flex-1 min-w-0 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-gray-700 bg-white dark:bg-gray-900 text-xs sm:text-[13px] font-mono text-slate-800 dark:text-gray-100">
           ${optionsHtml || '<option value="">Sin archivos en este movimiento</option>'}
         </select>
-        <span class="text-[11px] font-mono text-slate-500 dark:text-gray-400 whitespace-nowrap shrink-0">${curPos >= 0 ? `${curPos + 1}/${items.length}` : `0/${items.length}`}</span>
-        <button type="button" onclick="navegarVisorArchivo(1)" ${items.length <= 1 ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-gray-700 bg-slate-50 dark:bg-gray-800 hover:border-blue-400 text-xs font-bold text-slate-700 dark:text-gray-200 disabled:opacity-40 cursor-pointer shrink-0" title="Siguiente archivo (→)">
+        <span class="text-xs font-mono font-semibold text-slate-600 dark:text-gray-300 whitespace-nowrap shrink-0 px-1">${curPos >= 0 ? `${curPos + 1}/${items.length}` : `0/${items.length}`}</span>
+        <button type="button" onclick="navegarVisorArchivo(1)" ${items.length <= 1 ? 'disabled' : ''} class="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-gray-700 bg-slate-50 dark:bg-gray-800 hover:border-blue-400 text-xs font-bold text-slate-700 dark:text-gray-200 disabled:opacity-40 cursor-pointer shrink-0" title="Siguiente archivo (→)">
           <i class="fa-solid fa-chevron-right"></i>
         </button>
       </div>
@@ -3355,7 +3784,7 @@ async function abrirArchivoExpediente(docIndex, movementFilterOpt = null) {
   if (BACKEND_STATE.viewerBlobUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
     try {
       URL.revokeObjectURL(BACKEND_STATE.viewerBlobUrl);
-    } catch (e) {}
+    } catch (e) { }
   }
   let url = '#';
   if (typeof Blob !== 'undefined' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
@@ -3452,7 +3881,7 @@ function cerrarVisorArchivoExpediente() {
   if (BACKEND_STATE.viewerBlobUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
     try {
       URL.revokeObjectURL(BACKEND_STATE.viewerBlobUrl);
-    } catch (e) {}
+    } catch (e) { }
     BACKEND_STATE.viewerBlobUrl = null;
   }
 }
@@ -3686,6 +4115,309 @@ function obtenerContextoMovimientoActivo(movementIdOpt = null) {
 }
 window.obtenerContextoMovimientoActivo = obtenerContextoMovimientoActivo;
 
+function _tieneDatosRealesCove(cove) {
+  if (!cove || typeof cove !== 'object') return false;
+  return Boolean(
+    cove._isGeneratedCove ||
+    cove.emisor?.nombre ||
+    cove.emisor?.domicilio?.calle ||
+    cove.destinatario?.nombre ||
+    cove.destinatario?.domicilio?.calle ||
+    cove.correoElectronico ||
+    (cove.patenteAduanal || []).length > 0 ||
+    (cove.mercancias || []).length > 0
+  );
+}
+
+function _limpiarClonCove(cRec) {
+  if (!cRec || typeof cRec !== 'object') return null;
+  const clone = JSON.parse(JSON.stringify(cRec));
+  ['_satCfdi', '_coveFolio', '_sourceRelPath', '_sourceName', '_sourceSha256', '_sourceZip', '_pedimentoHint', '_sourceLabel', '_sourceKind', '_isGeneratedCove'].forEach(k => {
+    delete clone[k];
+  });
+  return clone;
+}
+
+function _sincronizarGeneratedCovesDesdeMeta(analysis, meta) {
+  const movements = analysis?.movements || [];
+  const coveList = meta?.coveList || [];
+  if (movements.length === 0 || coveList.length === 0) return;
+
+  coveList.forEach(cRec => {
+    const ownerMov = _resolverMovimientoDeRecurso(cRec, analysis) || (movements.length === 1 ? movements[0].id : null);
+    if (!ownerMov) return;
+    const isOfficial = Boolean(cRec._isGeneratedCove || cRec._sourceKind === 'COVE_XML' || cRec._sourceKind === 'COVE_PDF' || (cRec.emisor?.nombre && cRec.destinatario?.identificacion && (cRec.mercancias || []).length > 0));
+    if (!isOfficial) return;
+    const existing = BACKEND_STATE.generatedCovesByMovement?.[ownerMov];
+    if (existing && existing.updatedByUser) return;
+    const mv = movements.find(m => m.id === ownerMov);
+    BACKEND_STATE.generatedCovesByMovement[ownerMov] = {
+      movementId: ownerMov,
+      shortLabel: mv?.shortLabel || ownerMov,
+      pedimento: mv?.pedimento || cRec._pedimentoHint || '',
+      sourceLabel: cRec._sourceLabel || (cRec._sourceKind === 'COVE_PDF' ? 'Acuse COVE PDF' : 'XML COVE / Expediente'),
+      cove: _limpiarClonCove(cRec),
+      isOfficial: true,
+      updatedByUser: false,
+      updatedAt: existing?.updatedAt || new Date().toISOString()
+    };
+  });
+}
+
+function registrarCoveGeneradoEnMovimiento(coveObj, opts = {}) {
+  if (!coveObj || typeof coveObj !== 'object') return;
+  const ctx = obtenerContextoMovimientoActivo(opts.movementId || null);
+  const mvId = opts.movementId || ctx?.movementId || BACKEND_STATE.activeWorkflowMovementId;
+  if (!mvId) return;
+
+  const cleanClone = _limpiarClonCove(coveObj);
+  if (!cleanClone) return;
+  BACKEND_STATE.generatedCovesByMovement[mvId] = {
+    movementId: mvId,
+    shortLabel: ctx?.shortLabel || mvId,
+    pedimento: ctx?.pedimento || '',
+    sourceLabel: opts.sourceLabel || 'COVE generado en sesión',
+    cove: cleanClone,
+    isOfficial: true,
+    updatedByUser: opts.updatedByUser !== false,
+    updatedAt: new Date().toISOString()
+  };
+  BACKEND_STATE.movementCoveDrafts[mvId] = JSON.parse(JSON.stringify(cleanClone));
+  if (typeof renderBarrasContextoMovimiento === 'function') {
+    renderBarrasContextoMovimiento();
+  }
+}
+window.registrarCoveGeneradoEnMovimiento = registrarCoveGeneradoEnMovimiento;
+
+function _listarMovimientosConCoveDisponible(excludeMovementId = null) {
+  const graph = BACKEND_STATE.currentGraph || null;
+  const analysis = BACKEND_STATE.movementAnalysis || (graph ? analizarMovimientosYAnomalias(graph, { storeInState: false }) : null);
+  const meta = BACKEND_STATE.expedienteMeta || {};
+  const movements = analysis?.movements || [];
+  const results = [];
+
+  _sincronizarGeneratedCovesDesdeMeta(analysis, meta);
+
+  movements.forEach(mv => {
+    if (excludeMovementId && mv.id === excludeMovementId) return;
+
+    const gen = BACKEND_STATE.generatedCovesByMovement?.[mv.id];
+    if (gen && _tieneDatosRealesCove(gen.cove)) {
+      results.push({
+        movementId: mv.id,
+        shortLabel: mv.shortLabel,
+        pedimento: mv.pedimento || gen.pedimento || '',
+        sourceLabel: gen.sourceLabel || 'COVE generado',
+        cove: gen.cove,
+        priority: 1
+      });
+      return;
+    }
+
+    const draft = BACKEND_STATE.movementCoveDrafts?.[mv.id];
+    if (draft && _tieneDatosRealesCove(draft)) {
+      results.push({
+        movementId: mv.id,
+        shortLabel: mv.shortLabel,
+        pedimento: mv.pedimento || '',
+        sourceLabel: `Borrador ${mv.shortLabel}`,
+        cove: draft,
+        priority: 2
+      });
+      return;
+    }
+
+    const covesInMov = (meta.coveList || []).filter(c => _resolverMovimientoDeRecurso(c, analysis) === mv.id);
+    const bestCove = covesInMov.find(c => _tieneDatosRealesCove(c));
+    if (bestCove) {
+      results.push({
+        movementId: mv.id,
+        shortLabel: mv.shortLabel,
+        pedimento: mv.pedimento || bestCove._pedimentoHint || '',
+        sourceLabel: bestCove._sourceLabel || `Expediente ${mv.shortLabel}`,
+        cove: bestCove,
+        priority: 3
+      });
+    }
+  });
+
+  return results.sort((a, b) => a.priority - b.priority);
+}
+
+function _buscarPlantillaCoveExistente(excludeMovementId = null) {
+  const list = _listarMovimientosConCoveDisponible(excludeMovementId);
+  return list.length > 0 ? list[0] : null;
+}
+
+function _mezclarPlantillaCoveEnDestino(targetCove, templateCove, ctx = null, forceOverwrite = false) {
+  if (!targetCove || !templateCove) return { cove: targetCove, fieldsCopied: 0 };
+  let fieldsCopied = 0;
+  const _isBlank = (v) => v === null || v === undefined || String(v).trim() === '' || String(v).trim() === '—';
+  const _copyScalar = (dstObj, srcObj, key) => {
+    if (!dstObj || !srcObj) return;
+    if ((forceOverwrite || _isBlank(dstObj[key])) && !_isBlank(srcObj[key])) {
+      dstObj[key] = srcObj[key];
+      fieldsCopied++;
+    }
+  };
+
+  if (forceOverwrite || _isBlank(targetCove.tipoOperacion)) _copyScalar(targetCove, templateCove, 'tipoOperacion');
+  if (forceOverwrite || _isBlank(targetCove.tipoFigura)) _copyScalar(targetCove, templateCove, 'tipoFigura');
+  _copyScalar(targetCove, templateCove, 'tipoMoneda');
+  if ((forceOverwrite || !(Number(targetCove.tipoCambio) > 0)) && Number(templateCove.tipoCambio) > 0) {
+    targetCove.tipoCambio = templateCove.tipoCambio;
+    fieldsCopied++;
+  }
+  _copyScalar(targetCove, templateCove, 'correoElectronico');
+  _copyScalar(targetCove, templateCove, 'observaciones');
+
+  if ((forceOverwrite || !(targetCove.patenteAduanal || []).length) && Array.isArray(templateCove.patenteAduanal) && templateCove.patenteAduanal.length > 0) {
+    targetCove.patenteAduanal = [...templateCove.patenteAduanal];
+    fieldsCopied++;
+  }
+  if ((forceOverwrite || !(targetCove.rfcConsulta || []).length) && Array.isArray(templateCove.rfcConsulta) && templateCove.rfcConsulta.length > 0) {
+    targetCove.rfcConsulta = [...templateCove.rfcConsulta];
+    fieldsCopied++;
+  }
+
+  targetCove.factura = targetCove.factura || {};
+  if (templateCove.factura) {
+    if (forceOverwrite || _isBlank(targetCove.factura.subdivision) || targetCove.factura.subdivision === '0') {
+      if (!_isBlank(templateCove.factura.subdivision) && templateCove.factura.subdivision !== targetCove.factura.subdivision) {
+        targetCove.factura.subdivision = templateCove.factura.subdivision;
+        fieldsCopied++;
+      }
+    }
+    if (forceOverwrite || _isBlank(targetCove.factura.certificadoOrigen) || targetCove.factura.certificadoOrigen === '0') {
+      if (!_isBlank(templateCove.factura.certificadoOrigen) && templateCove.factura.certificadoOrigen !== targetCove.factura.certificadoOrigen) {
+        targetCove.factura.certificadoOrigen = templateCove.factura.certificadoOrigen;
+        fieldsCopied++;
+      }
+    }
+    _copyScalar(targetCove.factura, templateCove.factura, 'numeroExportadorAutorizado');
+  }
+
+  const domKeys = ['calle', 'numeroExterior', 'numeroInterior', 'colonia', 'localidad', 'municipio', 'entidadFederativa', 'pais', 'codigoPostal'];
+  const copyParty = (dstParty, srcParty, allowFullCopy = true) => {
+    if (!srcParty) return;
+    dstParty.domicilio = dstParty.domicilio || {};
+    const srcDom = srcParty.domicilio || {};
+    if (allowFullCopy) {
+      if (forceOverwrite || _isBlank(dstParty.tipoIdentificador) || dstParty.identificacion === '') {
+        _copyScalar(dstParty, srcParty, 'tipoIdentificador');
+      }
+      _copyScalar(dstParty, srcParty, 'identificacion');
+      _copyScalar(dstParty, srcParty, 'nombre');
+      _copyScalar(dstParty, srcParty, 'apellidoPaterno');
+      _copyScalar(dstParty, srcParty, 'apellidoMaterno');
+      domKeys.forEach(dk => _copyScalar(dstParty.domicilio, srcDom, dk));
+    } else {
+      _copyScalar(dstParty.domicilio, srcDom, 'pais');
+    }
+  };
+
+  targetCove.emisor = targetCove.emisor || { tipoIdentificador: '0', identificacion: '', nombre: '', apellidoPaterno: '', apellidoMaterno: '', domicilio: {} };
+  targetCove.destinatario = targetCove.destinatario || { tipoIdentificador: '1', identificacion: '', nombre: '', apellidoPaterno: '', apellidoMaterno: '', domicilio: {} };
+
+  const ownRfc = String(ctx?.rfc || targetCove.destinatario?.identificacion || '').trim().toUpperCase();
+  const tplRfc = String(templateCove.destinatario?.identificacion || '').trim().toUpperCase();
+  const isExpo = (targetCove.tipoOperacion || templateCove.tipoOperacion) === 'TOCE.EXP';
+  const sameContributor = !ownRfc || !tplRfc || ownRfc === tplRfc;
+
+  if (isExpo) {
+    const ownExpRfc = String(ctx?.rfc || targetCove.emisor?.identificacion || '').trim().toUpperCase();
+    const tplExpRfc = String(templateCove.emisor?.identificacion || '').trim().toUpperCase();
+    copyParty(targetCove.emisor, templateCove.emisor, forceOverwrite || !ownExpRfc || !tplExpRfc || ownExpRfc === tplExpRfc);
+    copyParty(targetCove.destinatario, templateCove.destinatario, true);
+  } else {
+    copyParty(targetCove.emisor, templateCove.emisor, true);
+    copyParty(targetCove.destinatario, templateCove.destinatario, forceOverwrite || sameContributor);
+    if (!forceOverwrite && ownRfc) {
+      targetCove.destinatario.identificacion = ownRfc;
+    }
+  }
+
+  const hasOwnMercancias = Array.isArray(targetCove.mercancias) && targetCove.mercancias.length > 0;
+  const hasValuedOwnMercancias = hasOwnMercancias && targetCove.mercancias.some(it =>
+    Number(it.valorTotal || it.valorDolares || 0) > 0 || (it.descripcionGenerica && !/^OPERACION\s/i.test(String(it.descripcionGenerica)))
+  );
+  const hasOwnScopedValuation = Number(ctx?.calcScoped?.valorFacturasUsd || 0) > 0;
+  if (Array.isArray(templateCove.mercancias) && templateCove.mercancias.length > 0) {
+    if (forceOverwrite || (!hasValuedOwnMercancias && !hasOwnScopedValuation)) {
+      targetCove.mercancias = JSON.parse(JSON.stringify(templateCove.mercancias));
+      fieldsCopied++;
+    } else if (hasOwnMercancias) {
+      const tplItem = templateCove.mercancias[0];
+      targetCove.mercancias.forEach(item => {
+        if (_isBlank(item.claveUnidadMedida) && !_isBlank(tplItem.claveUnidadMedida)) {
+          item.claveUnidadMedida = tplItem.claveUnidadMedida;
+          fieldsCopied++;
+        }
+        if (_isBlank(item.tipoMoneda) && !_isBlank(tplItem.tipoMoneda)) {
+          item.tipoMoneda = tplItem.tipoMoneda;
+          fieldsCopied++;
+        }
+      });
+    }
+  }
+
+  if (_isBlank(targetCove.numeroFacturaOriginal) && (!ctx?.pedimento || forceOverwrite) && !_isBlank(templateCove.numeroFacturaOriginal)) {
+    targetCove.numeroFacturaOriginal = templateCove.numeroFacturaOriginal;
+    fieldsCopied++;
+  }
+  if (_isBlank(targetCove.fechaExpedicion) && !_isBlank(templateCove.fechaExpedicion)) {
+    targetCove.fechaExpedicion = templateCove.fechaExpedicion;
+    fieldsCopied++;
+  }
+
+  return { cove: targetCove, fieldsCopied };
+}
+
+function copiarCoveDesdeMovimiento(sourceMovId) {
+  const ctx = obtenerContextoMovimientoActivo();
+  if (!ctx || !ctx.movement) return;
+  const sources = _listarMovimientosConCoveDisponible(ctx.movementId);
+  const chosenSrc = sources.find(s => s.movementId === sourceMovId);
+  if (!chosenSrc || !chosenSrc.cove) {
+    if (typeof showToast === 'function') showToast('No se encontró un COVE generado en el movimiento seleccionado.', 'warning');
+    return;
+  }
+
+  if (typeof readFormInputs === 'function') readFormInputs();
+  const baseTarget = JSON.parse(JSON.stringify(APP_STATE.cove || (typeof _createBlankCoveRecord === 'function' ? _createBlankCoveRecord() : {})));
+  const preservedFactura = String(baseTarget.numeroFacturaOriginal || '').trim();
+  const preservedFecha = String(baseTarget.fechaExpedicion || '').trim();
+
+  const merged = _mezclarPlantillaCoveEnDestino(baseTarget, chosenSrc.cove, ctx, true);
+  if (preservedFactura) merged.cove.numeroFacturaOriginal = preservedFactura;
+  if (preservedFecha) merged.cove.fechaExpedicion = preservedFecha;
+  merged.cove._manualEdited = true;
+
+  APP_STATE.cove = merged.cove;
+  BACKEND_STATE.movementCoveDrafts[ctx.movementId] = JSON.parse(JSON.stringify(merged.cove));
+  BACKEND_STATE.coveInheritedFromByMovement[ctx.movementId] = {
+    sourceMovId: chosenSrc.movementId,
+    sourceMovLabel: chosenSrc.shortLabel,
+    sourceLabel: chosenSrc.sourceLabel,
+    fieldsCopied: merged.fieldsCopied
+  };
+
+  if (typeof populateFormInputs === 'function') populateFormInputs();
+  if (typeof renderItemsTable === 'function') renderItemsTable();
+  if (typeof updateLiveSummary === 'function') updateLiveSummary();
+  if (typeof updateSatKpiCards === 'function') updateSatKpiCards();
+  if (typeof updateSatComparatorTable === 'function') updateSatComparatorTable();
+  renderBarrasContextoMovimiento();
+
+  if (typeof window.recordWorkflowAction === 'function') {
+    window.recordWorkflowAction('cove', `[${ctx.shortLabel}] Jaló COVE desde ${chosenSrc.shortLabel}`, `${chosenSrc.sourceLabel} · ${merged.fieldsCopied} campo(s) aplicados`);
+  }
+  if (typeof showToast === 'function') {
+    showToast(`✓ Se jaló el COVE de ${chosenSrc.shortLabel} hacia ${ctx.shortLabel} (${merged.fieldsCopied} campo(s) aplicados).`, 'success');
+  }
+}
+window.copiarCoveDesdeMovimiento = copiarCoveDesdeMovimiento;
+
 function _renderMovementContextBannerHtml(ctx, opts = {}) {
   if (!ctx || !ctx.movement) return '';
   const mv = ctx.movement;
@@ -3700,50 +4432,96 @@ function _renderMovementContextBannerHtml(ctx, opts = {}) {
               class="px-3 py-1.5 rounded-xl border text-xs font-bold inline-flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap ${cls}"
               title="${esc(m.title)}">
         <span class="font-mono">${esc(m.shortLabel)}</span>
-        <span class="opacity-85 font-normal hidden sm:inline">(${esc(m.pedimento ? 'Ped. ' + m.pedimento : m.docIndices.length + ' docs')})</span>
+        <span class="opacity-85 font-normal">${esc(m.pedimento ? 'Ped. ' + m.pedimento : m.docIndices.length + ' docs')}</span>
       </button>
     `;
   }).join('');
 
-  const metaBits = [
-    ctx.pedimento ? `Ped. ${ctx.pedimento}` : '',
-    ctx.cvePedimento ? `Clave ${ctx.cvePedimento}` : '',
-    ctx.rfc ? `RFC ${ctx.rfc}` : '',
-    mv.dateLabel || '',
-    mv.materialSummary || ''
+  const metaChips = [
+    ctx.pedimento ? { label: 'Pedimento', value: ctx.pedimento } : null,
+    ctx.cvePedimento ? { label: 'Clave', value: ctx.cvePedimento } : null,
+    ctx.rfc ? { label: 'RFC', value: ctx.rfc } : null,
+    mv.dateLabel ? { label: 'Fecha', value: mv.dateLabel } : null,
+    mv.materialSummary ? { label: 'Material', value: mv.materialSummary } : null
   ].filter(Boolean);
 
   if (compact) {
     return `
-      <div class="flex items-center gap-2 flex-wrap min-w-0">
+      <div class="flex flex-wrap items-center gap-2.5 min-w-0 flex-1">
         <span class="px-2.5 py-1 rounded-full text-[11px] font-mono font-bold ${_movBadgeClasses(mv.color)} shrink-0">
-          Trabajando en ${esc(mv.shortLabel)}
+          Activo: ${esc(mv.shortLabel)}
         </span>
-        <span class="text-xs text-slate-600 dark:text-gray-300 font-medium break-words">
-          ${esc(mv.title)}${metaBits.length > 0 ? ' · ' + esc(metaBits.slice(0, 3).join(' · ')) : ''}
+        <span class="text-xs sm:text-[13px] text-slate-700 dark:text-gray-200 font-semibold break-words leading-snug">
+          ${esc(mv.title)}${ctx.pedimento ? ` · Ped. ${esc(ctx.pedimento)}` : ''}
         </span>
       </div>
       <div class="flex flex-wrap items-center gap-1.5 shrink-0">${pillButtons}</div>
     `;
   }
 
+  const metaChipsHtml = metaChips.length > 0
+    ? `
+      <div class="flex flex-wrap items-center gap-2 pt-2 border-t border-indigo-200/70 dark:border-indigo-800/60">
+        ${metaChips.map(ch => `
+          <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/90 dark:bg-gray-900/75 border border-indigo-200/80 dark:border-indigo-800/80 text-xs">
+            <span class="text-[10px] font-bold uppercase tracking-wide text-slate-500 dark:text-gray-400">${esc(ch.label)}:</span>
+            <strong class="font-mono text-slate-900 dark:text-white break-words">${esc(ch.value)}</strong>
+          </span>
+        `).join('')}
+      </div>
+    `
+    : '';
+
+  const isCoveStep = opts.stepId === 'cove';
+  let coveInheritanceRow = '';
+  if (isCoveStep) {
+    const inheritedInfo = BACKEND_STATE.coveInheritedFromByMovement?.[ctx.movementId];
+    const ownGen = BACKEND_STATE.generatedCovesByMovement?.[ctx.movementId];
+    const hasOwnXmlOrPdf = (ctx.coveEntries || []).some(en => en.cove?._isGeneratedCove || en.cove?._sourceKind === 'COVE_XML' || en.cove?._sourceKind === 'COVE_PDF');
+    const availableSources = _listarMovimientosConCoveDisponible(ctx.movementId);
+
+    const originChip = (ownGen || hasOwnXmlOrPdf)
+      ? `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-100/90 dark:bg-emerald-950/60 border border-emerald-300 dark:border-emerald-700 text-xs font-bold text-emerald-800 dark:text-emerald-200"><i class="fa-solid fa-circle-check"></i> COVE propio detectado</span>`
+      : inheritedInfo
+        ? `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-indigo-100/90 dark:bg-indigo-950/60 border border-indigo-300 dark:border-indigo-700 text-xs font-bold text-indigo-800 dark:text-indigo-200"><i class="fa-solid fa-code-merge"></i> Datos jalados automáticamente desde ${esc(inheritedInfo.sourceMovLabel)}</span>`
+        : `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/90 dark:bg-gray-900/75 border border-slate-200 dark:border-gray-700 text-xs font-semibold text-slate-600 dark:text-gray-300">Prellenado base del movimiento</span>`;
+
+    const copyButtons = availableSources.map(src => `
+      <button type="button" onclick="copiarCoveDesdeMovimiento('${esc(src.movementId)}')" class="px-3 py-1 rounded-xl bg-white dark:bg-gray-900 hover:bg-indigo-600 hover:text-white border border-indigo-300 dark:border-indigo-700 text-indigo-700 dark:text-indigo-200 text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer" title="Copiar estructura, domicilios y datos del COVE de ${esc(src.shortLabel)}">
+        <i class="fa-solid fa-clone"></i>
+        <span>Jalar COVE de ${esc(src.shortLabel)}${src.pedimento ? ' (' + esc(src.pedimento) + ')' : ''}</span>
+      </button>
+    `).join('');
+
+    coveInheritanceRow = `
+      <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-indigo-200/70 dark:border-indigo-800/60">
+        ${originChip}
+        ${copyButtons ? `<div class="flex flex-wrap items-center gap-1.5">${copyButtons}</div>` : ''}
+      </div>
+    `;
+  }
+
   return `
-    <div class="p-4 sm:p-5 rounded-2xl bg-gradient-to-r from-indigo-50 via-blue-50 to-sky-50 dark:from-indigo-950/40 dark:via-blue-950/35 dark:to-sky-950/35 border border-indigo-200 dark:border-indigo-800 flex flex-col lg:flex-row lg:items-center justify-between gap-3.5">
-      <div class="min-w-0 flex-1 space-y-1">
-        <div class="flex flex-wrap items-center gap-2">
-          <span class="px-2.5 py-0.5 rounded-full text-[11px] font-mono font-bold ${_movBadgeClasses(mv.color)}">
+    <div class="p-4 sm:p-5 rounded-2xl bg-gradient-to-r from-indigo-50 via-blue-50 to-sky-50 dark:from-indigo-950/40 dark:via-blue-950/35 dark:to-sky-950/35 border border-indigo-200 dark:border-indigo-800 space-y-3">
+      <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+        <div class="flex flex-wrap items-center gap-2.5 min-w-0">
+          <span class="px-2.5 py-1 rounded-full text-[11px] font-mono font-bold ${_movBadgeClasses(mv.color)} shrink-0">
             Movimiento activo: ${esc(mv.shortLabel)}
           </span>
-          <strong class="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-white break-words">
+          <strong class="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white break-words leading-snug">
             ${esc(opts.heading || mv.title)}
           </strong>
         </div>
-        <p class="text-[11px] sm:text-xs text-slate-600 dark:text-gray-300 break-words">
-          ${esc(opts.subtitle || 'Selecciona si deseas trabajar esta pantalla con el Movimiento 1, 2 u otro del lote.')}
-          ${metaBits.length > 0 ? ` <span class="font-mono font-semibold text-slate-800 dark:text-gray-100">· ${esc(metaBits.join(' · '))}</span>` : ''}
-        </p>
+        <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+          <span class="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-gray-400 mr-1">Cambiar movimiento:</span>
+          ${pillButtons}
+        </div>
       </div>
-      <div class="flex flex-wrap items-center gap-1.5 shrink-0">${pillButtons}</div>
+      <p class="text-xs sm:text-[13px] text-slate-600 dark:text-gray-300 leading-relaxed break-words">
+        ${esc(opts.subtitle || 'Selecciona si deseas trabajar esta pantalla con el Movimiento 1, 2 u otro del lote.')}
+      </p>
+      ${metaChipsHtml}
+      ${coveInheritanceRow}
     </div>
   `;
 }
@@ -3777,16 +4555,19 @@ function renderBarrasContextoMovimiento() {
   const stepConfigs = [
     {
       id: 'cove-movement-context-bar',
+      stepId: 'cove',
       heading: `${ctx.shortLabel} · Generador COVE VUCEM`,
-      subtitle: 'Los campos, mercancías y XML/PDF de esta pantalla corresponden únicamente al movimiento seleccionado.'
+      subtitle: 'Si otro movimiento ya tiene COVE generado, se heredan automáticamente emisor, domicilios y configuración reutilizable.'
     },
     {
       id: 'sat-movement-context-bar',
+      stepId: 'comparator',
       heading: `${ctx.shortLabel} · Auditoría y Cotejo SAT`,
       subtitle: 'La validación 3-Vías (CSF, CFDI, COVE), UUID fiscal y el Dictamen PDF se generan para este movimiento.'
     },
     {
       id: 'mve-movement-context-bar',
+      stepId: 'mve',
       heading: `${ctx.shortLabel} · Manifestación de Valor (MVE E2)`,
       subtitle: 'Los importes comerciales, incrementables y valor en aduana corresponden a este movimiento.'
     }
@@ -4101,33 +4882,62 @@ function sincronizarModulosConBackend(data, notify = false, movementIdOpt = null
   const activeRfc = ctx ? ctx.rfc : (id.rfc && id.rfc !== 'SIN_RFC' && id.rfc !== 'DESC' ? id.rfc : '');
 
   if (APP_STATE?.cove) {
+    _sincronizarGeneratedCovesDesdeMeta(ctx?.analysis, expMeta);
     const scopedEntries = ctx ? ctx.coveEntries : (expMeta.coveList || []).map((cove, idx) => ({ cove, globalIndex: idx }));
     if (scopedEntries.length > 0) {
       const stillInScope = scopedEntries.some(en => en.globalIndex === (expMeta.selectedIndex || 0));
       const targetIdx = stillInScope ? (expMeta.selectedIndex || 0) : scopedEntries[0].globalIndex;
+      const chosenEntry = scopedEntries.find(en => en.globalIndex === targetIdx)?.cove;
       renderSelectorCovesExpediente(ctx);
       seleccionarCoveDeExpediente(targetIdx, ctx);
+
+      if (ctx && chosenEntry && !chosenEntry._isGeneratedCove && chosenEntry._sourceKind !== 'COVE_XML' && chosenEntry._sourceKind !== 'COVE_PDF') {
+        const savedDraft = BACKEND_STATE.movementCoveDrafts?.[ctx.movementId];
+        if (savedDraft) {
+          _mezclarPlantillaCoveEnDestino(APP_STATE.cove, savedDraft, ctx, false);
+        }
+        const needsReusedFields = !APP_STATE.cove.correoElectronico || !APP_STATE.cove.emisor?.nombre || !APP_STATE.cove.emisor?.domicilio?.calle || !(APP_STATE.cove.patenteAduanal || []).length;
+        if (needsReusedFields) {
+          const tpl = _buscarPlantillaCoveExistente(ctx.movementId);
+          if (tpl) {
+            const inh = _mezclarPlantillaCoveEnDestino(APP_STATE.cove, tpl.cove, ctx, false);
+            if (inh.fieldsCopied > 0) {
+              BACKEND_STATE.coveInheritedFromByMovement[ctx.movementId] = {
+                sourceMovId: tpl.movementId,
+                sourceMovLabel: tpl.shortLabel,
+                sourceLabel: tpl.sourceLabel,
+                fieldsCopied: inh.fieldsCopied
+              };
+              if (typeof populateFormInputs === 'function') populateFormInputs();
+              if (typeof renderItemsTable === 'function') renderItemsTable();
+              if (typeof updateLiveSummary === 'function') updateLiveSummary();
+              if (typeof updateSatKpiCards === 'function') updateSatKpiCards();
+              if (typeof updateSatComparatorTable === 'function') updateSatComparatorTable();
+            }
+          }
+        }
+      }
     } else {
       renderSelectorCovesExpediente(ctx);
       const savedDraft = ctx && BACKEND_STATE.movementCoveDrafts?.[ctx.movementId];
       const freshCove = savedDraft
         ? JSON.parse(JSON.stringify(savedDraft))
         : (typeof _createBlankCoveRecord === 'function' ? _createBlankCoveRecord() : {
-            tipoOperacion: 'TOCE.IMP',
-            tipoFigura: '1',
-            numeroFacturaOriginal: '',
-            fechaExpedicion: '',
-            tipoMoneda: '',
-            tipoCambio: '',
-            correoElectronico: '',
-            observaciones: '',
-            rfcConsulta: [],
-            patenteAduanal: [],
-            factura: { subdivision: '0', certificadoOrigen: '0', numeroExportadorAutorizado: '' },
-            emisor: { tipoIdentificador: '0', identificacion: '', nombre: '', apellidoPaterno: '', apellidoMaterno: '', domicilio: { calle: '', numeroExterior: '', numeroInterior: '', colonia: '', localidad: '', municipio: '', entidadFederativa: '', pais: '', codigoPostal: '' } },
-            destinatario: { tipoIdentificador: '1', identificacion: '', nombre: '', apellidoPaterno: '', apellidoMaterno: '', domicilio: { calle: '', numeroExterior: '', numeroInterior: '', colonia: '', localidad: '', municipio: '', entidadFederativa: '', pais: '', codigoPostal: '' } },
-            mercancias: []
-          });
+          tipoOperacion: 'TOCE.IMP',
+          tipoFigura: '1',
+          numeroFacturaOriginal: '',
+          fechaExpedicion: '',
+          tipoMoneda: '',
+          tipoCambio: '',
+          correoElectronico: '',
+          observaciones: '',
+          rfcConsulta: [],
+          patenteAduanal: [],
+          factura: { subdivision: '0', certificadoOrigen: '0', numeroExportadorAutorizado: '' },
+          emisor: { tipoIdentificador: '0', identificacion: '', nombre: '', apellidoPaterno: '', apellidoMaterno: '', domicilio: { calle: '', numeroExterior: '', numeroInterior: '', colonia: '', localidad: '', municipio: '', entidadFederativa: '', pais: '', codigoPostal: '' } },
+          destinatario: { tipoIdentificador: '1', identificacion: '', nombre: '', apellidoPaterno: '', apellidoMaterno: '', domicilio: { calle: '', numeroExterior: '', numeroInterior: '', colonia: '', localidad: '', municipio: '', entidadFederativa: '', pais: '', codigoPostal: '' } },
+          mercancias: []
+        });
       APP_STATE.cove = freshCove;
       if (APP_STATE.satValidation) {
         APP_STATE.satValidation.cfdi = ctx?.defaultSatCfdi || null;
@@ -4217,6 +5027,24 @@ function sincronizarModulosConBackend(data, notify = false, movementIdOpt = null
           descripcionesEspecificas: []
         }];
       }
+
+      // Jalar automáticamente estructura reutilizable desde cualquier COVE ya generado o capturado en otro movimiento
+      if (ctx) {
+        const tpl = _buscarPlantillaCoveExistente(ctx.movementId);
+        if (tpl && (!savedDraft || !savedDraft._manualEdited)) {
+          const inh = _mezclarPlantillaCoveEnDestino(APP_STATE.cove, tpl.cove, ctx, false);
+          if (inh.fieldsCopied > 0) {
+            BACKEND_STATE.coveInheritedFromByMovement[ctx.movementId] = {
+              sourceMovId: tpl.movementId,
+              sourceMovLabel: tpl.shortLabel,
+              sourceLabel: tpl.sourceLabel,
+              fieldsCopied: inh.fieldsCopied
+            };
+          }
+        }
+        BACKEND_STATE.movementCoveDrafts[ctx.movementId] = JSON.parse(JSON.stringify(APP_STATE.cove));
+      }
+
       if (typeof populateFormInputs === 'function') populateFormInputs();
       if (typeof renderItemsTable === 'function') renderItemsTable();
       if (typeof updateLiveSummary === 'function') updateLiveSummary();
@@ -4320,13 +5148,13 @@ function renderBuzonMovementTabs(analysis) {
         ${tabBtn('ALL', 'Todos los archivos', totalEvaluated)}
         ${movements.map(mv => tabBtn(mv.id, `${esc(mv.shortLabel)}${mv.pedimento ? ' · Ped. ' + esc(mv.pedimento) : ''}`, mv.docIndices.length)).join('')}
         ${tabBtn(
-          'ANOMALIES',
-          '<i class="fa-solid fa-triangle-exclamation"></i> En rojo / No pertenecen',
-          badCount,
-          badCount > 0
-            ? 'bg-rose-100 hover:bg-rose-200 text-rose-800 border-rose-400 dark:bg-rose-950/60 dark:text-rose-200 dark:border-rose-700'
-            : 'bg-slate-100 text-slate-500 border-slate-200 dark:bg-gray-800 dark:text-gray-400 dark:border-gray-700'
-        )}
+    'ANOMALIES',
+    '<i class="fa-solid fa-triangle-exclamation"></i> En rojo / No pertenecen',
+    badCount,
+    badCount > 0
+      ? 'bg-rose-100 hover:bg-rose-200 text-rose-800 border-rose-400 dark:bg-rose-950/60 dark:text-rose-200 dark:border-rose-700'
+      : 'bg-slate-100 text-slate-500 border-slate-200 dark:bg-gray-800 dark:text-gray-400 dark:border-gray-700'
+  )}
       </div>
     </div>
   `;
@@ -4393,33 +5221,35 @@ function renderDocumentosClasificadosEnBuzon(data) {
             : 'bg-sky-50 dark:bg-sky-900/30 text-sky-600 dark:text-sky-400';
 
           return `
-            <div class="flex flex-col sm:flex-row sm:items-center justify-between p-3.5 rounded-xl ${rowBorder} gap-3 min-w-0">
-              <div class="flex items-start gap-3 min-w-0 flex-1">
-                <div class="w-8 h-8 rounded-lg ${iconBox} flex items-center justify-center text-sm shrink-0 mt-0.5">
-                  <i class="fa-solid ${isBad ? 'fa-triangle-exclamation' : 'fa-file-lines'}"></i>
-                </div>
-                <div class="min-w-0 flex-1">
-                  <div class="flex flex-wrap items-center gap-1.5">
-                    <span class="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold ${_movBadgeClasses(metaItem.movementColor)}">${esc(metaItem.movementLabel)}</span>
-                    ${isBad ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-600 text-white">${esc(metaItem.badgeLabel || 'NO PERTENECE')}</span>` : ''}
-                    ${metaItem.detectedDate ? `<span class="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-gray-700 text-slate-700 dark:text-gray-200 font-mono text-[10px]"><i class="fa-regular fa-calendar mr-1"></i>${esc(metaItem.detectedDate)}</span>` : ''}
-                    ${metaItem.materialPreview ? `<span class="px-1.5 py-0.5 rounded bg-amber-100/80 dark:bg-amber-900/40 text-amber-800 dark:text-amber-200 font-mono text-[10px]">${esc(metaItem.materialPreview)}</span>` : ''}
+            <div class="p-4 rounded-xl ${rowBorder} space-y-2.5 min-w-0">
+              <div class="flex flex-col sm:flex-row sm:items-start justify-between gap-3 min-w-0">
+                <div class="flex items-start gap-3 min-w-0 flex-1">
+                  <div class="w-9 h-9 rounded-lg ${iconBox} flex items-center justify-center text-sm shrink-0">
+                    <i class="fa-solid ${isBad ? 'fa-triangle-exclamation' : 'fa-file-lines'}"></i>
                   </div>
-                  <span class="text-xs font-bold ${isBad ? 'text-rose-900 dark:text-rose-100' : 'text-gray-900 dark:text-white'} break-all leading-snug font-mono block mt-1">${esc(doc.ruta_interna_origen || doc.archivo_original)}</span>
-                  <span class="text-[11px] ${isBad ? 'text-rose-700 dark:text-rose-300 font-semibold' : 'text-gray-500 dark:text-gray-400 font-medium'} break-words leading-snug block mt-0.5">
-                    ${isBad ? esc((metaItem.reasons || []).map(r => r.text || r).join(' · ')) : `${esc(doc.nombre_amigable)} · ${esc(metaItem.matchSummary || doc.clase_documento)}`}
-                  </span>
+                  <div class="min-w-0 flex-1 space-y-1">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <span class="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold ${_movBadgeClasses(metaItem.movementColor)}">${esc(metaItem.movementLabel)}</span>
+                      ${isBad ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-600 text-white">${esc(metaItem.badgeLabel || 'NO PERTENECE')}</span>` : ''}
+                      ${metaItem.detectedDate ? `<span class="px-2 py-0.5 rounded bg-slate-100 dark:bg-gray-700 text-slate-700 dark:text-gray-200 font-mono text-[10px]"><i class="fa-regular fa-calendar mr-1"></i>${esc(metaItem.detectedDate)}</span>` : ''}
+                      ${metaItem.materialPreview ? `<span class="px-2 py-0.5 rounded bg-amber-100/80 dark:bg-amber-900/40 text-amber-800 dark:text-amber-200 font-mono text-[10px]">${esc(metaItem.materialPreview)}</span>` : ''}
+                    </div>
+                    <div class="text-xs sm:text-[13px] font-bold ${isBad ? 'text-rose-900 dark:text-rose-100' : 'text-gray-900 dark:text-white'} break-words leading-snug font-mono">${esc(doc.archivo_original || doc.ruta_interna_origen)}</div>
+                    <p class="text-xs ${isBad ? 'text-rose-700 dark:text-rose-300 font-semibold' : 'text-gray-600 dark:text-gray-300'} break-words leading-relaxed">
+                      ${isBad ? esc((metaItem.reasons || []).map(r => r.text || r).join(' · ')) : `${esc(doc.nombre_amigable)} · ${esc(metaItem.matchSummary || doc.clase_documento)}`}
+                    </p>
+                  </div>
+                </div>
+                <div class="flex items-center gap-2.5 shrink-0">
+                  <span class="text-gray-500 dark:text-gray-400 font-mono text-xs whitespace-nowrap">${Number(doc.peso_kb || 0).toFixed(1)} KB</span>
+                  <button type="button" onclick="abrirArchivoExpediente(${idx}, '${esc(metaItem.movementId)}')" class="px-3 py-1.5 rounded-lg ${isBad ? 'bg-rose-600 hover:bg-rose-700' : 'bg-blue-600 hover:bg-blue-700'} text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap">
+                    <i class="fa-solid fa-eye"></i>
+                    <span>Abrir</span>
+                  </button>
                 </div>
               </div>
-              <div class="flex items-center flex-wrap gap-2 shrink-0 max-w-full text-xs">
-                <span class="text-gray-400 font-mono text-[11px] whitespace-nowrap">${Number(doc.peso_kb || 0).toFixed(1)} KB</span>
-                <span class="px-2 py-0.5 rounded text-[10px] font-semibold ${isBad ? 'bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-200 border border-rose-300 dark:border-rose-700' : 'bg-sky-50 text-sky-700 dark:bg-sky-950 dark:text-sky-300 border border-sky-200 dark:border-sky-800'} font-mono break-all" title="${esc(metaItem.zipPathByMovement)}">
-                  ${esc(metaItem.zipPathByMovement)}
-                </span>
-                <button type="button" onclick="abrirArchivoExpediente(${idx}, '${esc(metaItem.movementId)}')" class="px-2.5 py-1 rounded-lg ${isBad ? 'bg-rose-600 hover:bg-rose-700' : 'bg-blue-600 hover:bg-blue-700'} text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap">
-                  <i class="fa-solid fa-eye"></i>
-                  <span>Abrir</span>
-                </button>
+              <div class="px-3 py-2 rounded-lg ${isBad ? 'bg-rose-100/70 text-rose-800 dark:bg-rose-950/60 dark:text-rose-200 border border-rose-200 dark:border-rose-800' : 'bg-slate-50 dark:bg-gray-900/70 text-sky-800 dark:text-sky-300 border border-slate-200/80 dark:border-gray-700'} text-[11px] font-mono break-words leading-relaxed">
+                <span class="text-[10px] font-sans font-bold uppercase tracking-wider text-slate-500 dark:text-gray-400 mr-1.5">Destino .ZIP:</span>${esc(metaItem.zipPathByMovement)}
               </div>
             </div>
           `;
@@ -4466,8 +5296,8 @@ function renderDocumentosClasificadosEnBuzon(data) {
     const borderCol = isBad
       ? 'border-2 border-rose-500 bg-rose-50/90 dark:bg-rose-950/40'
       : isWarn
-      ? 'border-amber-300 dark:border-amber-700 bg-amber-50/40 dark:bg-amber-950/20'
-      : 'border-sky-200 dark:border-sky-800/60 bg-sky-50/40 dark:bg-sky-950/20';
+        ? 'border-amber-300 dark:border-amber-700 bg-amber-50/40 dark:bg-amber-950/20'
+        : 'border-sky-200 dark:border-sky-800/60 bg-sky-50/40 dark:bg-sky-950/20';
 
     const overrideVal = BACKEND_STATE.manualMovementOverrides?.[metaItem.docKey] || '';
     const moveOptionsHtml = [
@@ -4477,55 +5307,88 @@ function renderDocumentosClasificadosEnBuzon(data) {
     ].join('');
 
     return `
-      <div class="p-5 rounded-2xl border ${borderCol} hover:shadow-md transition-all flex flex-col justify-between min-w-0 overflow-hidden">
-        <div class="min-w-0">
-          <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
-            <span class="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold ${_movBadgeClasses(metaItem.movementColor)}">
+      <div class="p-5 rounded-2xl border ${borderCol} hover:shadow-md transition-all flex flex-col justify-between gap-4 min-w-0">
+        <div class="min-w-0 space-y-3.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="px-2.5 py-0.5 rounded-full text-[11px] font-mono font-bold ${_movBadgeClasses(metaItem.movementColor)}">
               ${esc(metaItem.movementLabel)}
             </span>
             ${isBad ? `
-              <span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-rose-600 text-white shrink-0 whitespace-nowrap">
+              <span class="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-rose-600 text-white shrink-0 whitespace-nowrap">
                 ${esc(metaItem.badgeLabel || 'NO PERTENECE')}
               </span>
             ` : `
-              <span class="text-[10px] font-bold px-2 py-0.5 rounded-full shrink-0 whitespace-nowrap ${isWarn ? 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300' : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300'}">
+              <span class="text-[11px] font-bold px-2.5 py-0.5 rounded-full shrink-0 whitespace-nowrap ${isWarn ? 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300' : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300'}">
                 ${Number(doc.confianza_pct || 100).toFixed(1)}% ML
               </span>
             `}
           </div>
-          <div class="flex items-start justify-between gap-2.5 mb-3">
-            <div class="min-w-0 flex-1">
-              <h4 class="text-sm font-bold ${isBad ? 'text-rose-900 dark:text-rose-100' : 'text-gray-900 dark:text-white'} break-words leading-snug">${esc(doc.nombre_amigable)}</h4>
-              <span class="text-[11px] font-mono ${isBad ? 'text-rose-700 dark:text-rose-300' : 'text-gray-500 dark:text-gray-400'} break-all leading-snug block mt-1" title="${esc(doc.archivo_original)}">${esc(doc.archivo_original)}</span>
+
+          <div class="space-y-1.5 min-w-0">
+            <h4 class="text-[15px] font-extrabold ${isBad ? 'text-rose-900 dark:text-rose-100' : 'text-gray-900 dark:text-white'} break-words leading-snug">${esc(doc.nombre_amigable)}</h4>
+            <div class="px-3 py-2 rounded-xl bg-white/85 dark:bg-gray-900/75 border ${isBad ? 'border-rose-200 dark:border-rose-800' : 'border-slate-200/80 dark:border-gray-700'} text-xs font-mono ${isBad ? 'text-rose-800 dark:text-rose-200' : 'text-slate-700 dark:text-gray-200'} break-words leading-snug" title="${esc(doc.archivo_original)}">
+              ${esc(doc.archivo_original)}
             </div>
           </div>
+
           ${isBad ? `
-            <div class="mb-3 p-2.5 rounded-xl bg-rose-100/90 dark:bg-rose-900/40 border border-rose-300 dark:border-rose-700 text-[11px] font-semibold text-rose-800 dark:text-rose-200 break-words leading-snug">
-              <i class="fa-solid fa-circle-exclamation mr-1"></i>
-              ${esc((metaItem.reasons || []).map(r => r.text || r).join(' · '))}
+            <div class="p-3 rounded-xl bg-rose-100/90 dark:bg-rose-900/40 border border-rose-300 dark:border-rose-700 text-xs text-rose-900 dark:text-rose-100 break-words leading-relaxed space-y-1">
+              <div class="font-bold text-rose-800 dark:text-rose-200"><i class="fa-solid fa-circle-exclamation mr-1.5"></i>¿Por qué no es aceptado?</div>
+              <div class="font-medium">${esc(metaItem.rejectionSummary || (metaItem.reasons || []).map(r => r.text || r).join(' · '))}</div>
+              ${metaItem.rejectionAction ? `<div class="text-[11px] text-rose-700 dark:text-rose-300 pt-0.5"><strong>Acción:</strong> ${esc(metaItem.rejectionAction)}</div>` : ''}
             </div>
           ` : ''}
-          <div class="space-y-2 text-xs text-gray-600 dark:text-gray-300 pt-2.5 border-t ${isBad ? 'border-rose-200 dark:border-rose-800/70' : 'border-gray-200/70 dark:border-gray-700/60'}">
-            <div class="flex items-start justify-between gap-3"><span class="text-gray-400 shrink-0">Clase:</span> <strong class="font-mono text-[11px] text-right break-all leading-snug min-w-0">${esc(doc.clase_documento)}</strong></div>
-            <div class="flex items-start justify-between gap-3"><span class="text-gray-400 shrink-0">Fecha doc.:</span> <strong class="font-mono text-[11px] text-right break-words leading-snug min-w-0">${esc(metaItem.detectedDate || 'Sin fecha detectada')}</strong></div>
-            ${metaItem.materialPreview ? `<div class="flex items-start justify-between gap-3"><span class="text-gray-400 shrink-0">Material:</span> <strong class="font-mono text-[11px] text-right break-words leading-snug min-w-0">${esc(metaItem.materialPreview)}</strong></div>` : ''}
-            ${(metaItem.fracciones || []).length > 0 ? `<div class="flex items-start justify-between gap-3"><span class="text-gray-400 shrink-0">Fracciones:</span> <strong class="font-mono text-[11px] text-right break-all leading-snug min-w-0">${esc(metaItem.fracciones.join(', '))}</strong></div>` : ''}
-            <div class="flex items-start justify-between gap-3"><span class="text-gray-400 shrink-0">Carpeta .ZIP:</span> <strong class="font-mono text-[11px] text-right break-all leading-snug min-w-0">${esc(metaItem.zipPathByMovement)}</strong></div>
-            <div class="flex items-start justify-between gap-3"><span class="text-gray-400 shrink-0">Criterio:</span> <strong class="text-[11px] text-right break-words leading-snug min-w-0 ${isBad ? 'text-rose-700 dark:text-rose-300' : 'text-emerald-700 dark:text-emerald-300'}">${esc(metaItem.matchSummary || 'Clasificado')}</strong></div>
-            <div class="flex items-start justify-between gap-3"><span class="text-gray-400 shrink-0">Tamaño:</span> <strong class="text-right whitespace-nowrap">${Number(doc.peso_kb || 0).toFixed(2)} KB</strong></div>
+
+          <div class="grid grid-cols-2 gap-2.5 pt-3 border-t ${isBad ? 'border-rose-200 dark:border-rose-800/70' : 'border-gray-200/70 dark:border-gray-700/60'}">
+            <div class="data-kv-block p-2.5 rounded-xl bg-white/75 dark:bg-gray-900/50 border border-slate-200/70 dark:border-gray-700/60">
+              <span class="data-kv-label">Fecha doc.</span>
+              <strong class="data-kv-value font-mono font-bold">${esc(metaItem.detectedDate || 'Sin fecha')}</strong>
+            </div>
+            <div class="data-kv-block p-2.5 rounded-xl bg-white/75 dark:bg-gray-900/50 border border-slate-200/70 dark:border-gray-700/60">
+              <span class="data-kv-label">Tamaño</span>
+              <strong class="data-kv-value font-mono font-bold">${Number(doc.peso_kb || 0).toFixed(2)} KB</strong>
+            </div>
+          </div>
+
+          <div class="space-y-2.5">
+            <div class="data-kv-block">
+              <span class="data-kv-label">Clase ML</span>
+              <strong class="data-kv-value font-mono font-semibold">${esc(doc.clase_documento)}</strong>
+            </div>
+            ${metaItem.materialPreview ? `
+              <div class="data-kv-block">
+                <span class="data-kv-label">Material detectado</span>
+                <strong class="data-kv-value font-mono font-semibold text-amber-800 dark:text-amber-300">${esc(metaItem.materialPreview)}</strong>
+              </div>
+            ` : ''}
+            ${(metaItem.fracciones || []).length > 0 ? `
+              <div class="data-kv-block">
+                <span class="data-kv-label">Fracciones arancelarias</span>
+                <strong class="data-kv-value font-mono font-semibold">${esc(metaItem.fracciones.join(', '))}</strong>
+              </div>
+            ` : ''}
+            <div class="data-kv-block p-2.5 rounded-xl bg-white/80 dark:bg-gray-900/60 border border-slate-200/70 dark:border-gray-700/60">
+              <span class="data-kv-label">Destino .ZIP</span>
+              <strong class="data-kv-value font-mono text-[11px] font-semibold">${esc(metaItem.zipPathByMovement)}</strong>
+            </div>
+            <div class="data-kv-block">
+              <span class="data-kv-label">Criterio de asignación</span>
+              <strong class="data-kv-value font-semibold ${isBad ? 'text-rose-700 dark:text-rose-300' : 'text-emerald-700 dark:text-emerald-300'}">${esc(metaItem.matchSummary || 'Clasificado')}</strong>
+            </div>
           </div>
         </div>
-        <div class="mt-4 pt-3 border-t ${isBad ? 'border-rose-200 dark:border-rose-800/70' : 'border-gray-200/70 dark:border-gray-700/60'} space-y-2.5">
-          <div class="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono">
-            <span class="text-gray-500 break-all">SHA-256: ${esc((doc.sha256 || '').slice(0, 12))}...</span>
+
+        <div class="pt-3 border-t ${isBad ? 'border-rose-200 dark:border-rose-800/70' : 'border-gray-200/70 dark:border-gray-700/60'} space-y-2.5">
+          <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+            <span class="text-gray-500 dark:text-gray-400">SHA-256: ${esc((doc.sha256 || '').slice(0, 12))}...</span>
             <span class="shrink-0 ${isBad ? 'text-rose-600 dark:text-rose-300 font-bold' : isWarn ? 'text-amber-600 font-bold' : 'text-emerald-600 font-bold'}">
               ${isBad ? 'Marcado en rojo' : isWarn ? `${alertsCount} alerta(s)` : 'Validado'}
             </span>
           </div>
-          <select onchange="reasignarDocumentoAMovimiento('${esc(metaItem.docKey)}', this.value)" class="w-full px-2.5 py-1.5 rounded-lg border ${isBad ? 'border-rose-300 dark:border-rose-700 bg-white dark:bg-gray-900 text-rose-900 dark:text-rose-100' : 'border-slate-200 dark:border-gray-700 bg-white dark:bg-gray-900 text-slate-700 dark:text-gray-200'} text-[11px] font-semibold">
+          <select onchange="reasignarDocumentoAMovimiento('${esc(metaItem.docKey)}', this.value)" class="w-full px-3 py-2 rounded-xl border ${isBad ? 'border-rose-300 dark:border-rose-700 bg-white dark:bg-gray-900 text-rose-900 dark:text-rose-100' : 'border-slate-200 dark:border-gray-700 bg-white dark:bg-gray-900 text-slate-700 dark:text-gray-200'} text-xs font-semibold">
             ${moveOptionsHtml}
           </select>
-          <button type="button" onclick="abrirArchivoExpediente(${idx}, '${esc(metaItem.movementId)}')" class="w-full py-2 px-3 rounded-xl ${isBad ? 'bg-rose-600 hover:bg-rose-700' : 'bg-blue-600 hover:bg-blue-700'} text-white text-xs font-bold shadow-sm transition-all flex items-center justify-center gap-2 cursor-pointer">
+          <button type="button" onclick="abrirArchivoExpediente(${idx}, '${esc(metaItem.movementId)}')" class="w-full py-2.5 px-3 rounded-xl ${isBad ? 'bg-rose-600 hover:bg-rose-700' : 'bg-blue-600 hover:bg-blue-700'} text-white text-xs font-bold shadow-sm transition-all flex items-center justify-center gap-2 cursor-pointer">
             <i class="fa-solid fa-eye"></i>
             <span>Abrir archivo</span>
           </button>
@@ -4536,16 +5399,18 @@ function renderDocumentosClasificadosEnBuzon(data) {
 
   const zeroCards = visibleZeroDocs.map(zm => `
     <div class="p-5 rounded-2xl border-2 border-rose-500 bg-rose-50/90 dark:bg-rose-950/40 flex flex-col justify-between min-w-0 overflow-hidden">
-      <div class="min-w-0">
-        <div class="flex items-center justify-between gap-2 mb-2.5">
+      <div class="min-w-0 space-y-2">
+        <div class="flex items-center justify-between gap-2">
           <span class="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-rose-600 text-white">0.00 KB</span>
           <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-600 text-white">${esc(zm.badgeLabel)}</span>
         </div>
         <h4 class="text-sm font-bold text-rose-900 dark:text-rose-100 break-words leading-snug">${esc(zm.nombre_amigable)}</h4>
-        <span class="text-[11px] font-mono text-rose-700 dark:text-rose-300 break-all block mt-1">${esc(zm.archivo_original)}</span>
-        <p class="text-xs text-rose-700 dark:text-rose-300 font-semibold mt-2 break-words leading-relaxed">
-          ${esc((zm.reasons || []).map(r => r.text || r).join(' · '))}
-        </p>
+        <span class="text-[11px] font-mono text-rose-700 dark:text-rose-300 break-all block">${esc(zm.archivo_original)}</span>
+        <div class="p-2.5 rounded-xl bg-rose-100/90 dark:bg-rose-900/40 border border-rose-300 dark:border-rose-700 text-xs text-rose-900 dark:text-rose-100 break-words leading-relaxed space-y-1">
+          <div class="font-bold text-rose-800 dark:text-rose-200">¿Por qué no es aceptado?</div>
+          <div>${esc(zm.rejectionSummary || (zm.reasons || []).map(r => r.text || r).join(' · '))}</div>
+          ${zm.rejectionAction ? `<div class="text-[11px] text-rose-700 dark:text-rose-300"><strong>Acción:</strong> ${esc(zm.rejectionAction)}</div>` : ''}
+        </div>
       </div>
       <div class="mt-3 pt-2 border-t border-rose-200 dark:border-rose-800 text-[11px] font-mono text-rose-700 dark:text-rose-300 break-all">
         ${esc(zm.zipPathByMovement)}
@@ -4595,12 +5460,12 @@ function renderMovimientosSeparacionPanel(analysis, dbId) {
       const fname = mItem.archivo_original || `Documento ${dIdx + 1}`;
       const subInfo = [mItem.detectedDate || '', mItem.carpeta_normativa || ''].filter(Boolean).join(' · ');
       return `
-        <div class="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-white dark:bg-gray-800/80 border ${mItem.isBad ? 'border-rose-300 dark:border-rose-800' : 'border-slate-200 dark:border-gray-700'} text-[11px] min-w-0">
+        <div class="flex items-start justify-between gap-2.5 px-3 py-2 rounded-xl bg-white dark:bg-gray-800/85 border ${mItem.isBad ? 'border-rose-300 dark:border-rose-800' : 'border-slate-200 dark:border-gray-700'} text-xs min-w-0">
           <div class="min-w-0 flex-1">
-            <div class="font-mono font-semibold text-slate-800 dark:text-gray-100 truncate" title="${esc(fname)}">${esc(fname)}</div>
-            ${subInfo ? `<div class="text-[10px] text-slate-500 dark:text-gray-400 truncate">${esc(subInfo)}</div>` : ''}
+            <div class="font-mono font-bold text-slate-800 dark:text-gray-100 break-words leading-snug" title="${esc(fname)}">${esc(fname)}</div>
+            ${subInfo ? `<div class="text-[11px] text-slate-500 dark:text-gray-400 break-words leading-snug mt-0.5">${esc(subInfo)}</div>` : ''}
           </div>
-          <button type="button" onclick="abrirArchivoExpediente(${dIdx}, '${esc(mv.id)}')" class="px-2 py-1 rounded-md ${mItem.isBad ? 'bg-rose-600 hover:bg-rose-700' : 'bg-blue-600 hover:bg-blue-700'} text-white text-[10px] font-bold inline-flex items-center gap-1 shrink-0 cursor-pointer transition-colors">
+          <button type="button" onclick="abrirArchivoExpediente(${dIdx}, '${esc(mv.id)}')" class="px-2.5 py-1 rounded-lg ${mItem.isBad ? 'bg-rose-600 hover:bg-rose-700' : 'bg-blue-600 hover:bg-blue-700'} text-white text-[11px] font-bold inline-flex items-center gap-1 shrink-0 cursor-pointer transition-colors">
             <i class="fa-solid fa-eye"></i>
             <span>Ver</span>
           </button>
@@ -4609,54 +5474,107 @@ function renderMovimientosSeparacionPanel(analysis, dbId) {
     }).join('');
 
     const isMovActive = mv.id === (BACKEND_STATE.activeWorkflowMovementId || movements[0]?.id);
+    const q = mv.quality || evaluarCalidadMovimiento(mv, analysis, BACKEND_STATE.currentGraph);
+    const qBadgeCls = q?.tierColor === 'emerald'
+      ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300'
+      : q?.tierColor === 'sky'
+      ? 'bg-sky-100 text-sky-800 dark:bg-sky-950/70 dark:text-sky-300'
+      : q?.tierColor === 'amber'
+      ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300'
+      : 'bg-rose-100 text-rose-800 dark:bg-rose-950/70 dark:text-rose-300';
+    const qBarCls = q?.tierColor === 'emerald'
+      ? 'bg-emerald-500'
+      : q?.tierColor === 'sky'
+      ? 'bg-sky-500'
+      : q?.tierColor === 'amber'
+      ? 'bg-amber-500'
+      : 'bg-rose-500';
     return `
-    <div class="p-4 sm:p-5 rounded-2xl bg-slate-50 dark:bg-gray-900/70 ${isMovActive ? 'border-2 border-blue-500 ring-2 ring-blue-500/15' : 'border border-slate-200 dark:border-gray-700'} flex flex-col justify-between gap-3 min-w-0">
-      <div class="min-w-0">
-        <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
+    <div class="p-5 sm:p-6 rounded-2xl bg-slate-50 dark:bg-gray-900/70 ${isMovActive ? 'border-2 border-blue-500 ring-2 ring-blue-500/15' : 'border border-slate-200 dark:border-gray-700'} flex flex-col justify-between gap-4 min-w-0">
+      <div class="min-w-0 space-y-3.5">
+        <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-1.5 flex-wrap">
             <span class="px-2.5 py-0.5 rounded-full text-[11px] font-mono font-bold ${_movBadgeClasses(mv.color)}">
               ${esc(mv.shortLabel)}
             </span>
-            ${isMovActive ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-blue-600 text-white">Activo en flujo</span>` : ''}
+            ${q ? `<span class="px-2.5 py-0.5 rounded-full text-[11px] font-mono font-bold ${qBadgeCls}">${q.score}% · ${esc(q.tier)}</span>` : ''}
+            ${isMovActive ? `<span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-blue-600 text-white">Activo en flujo</span>` : ''}
           </div>
-          <span class="text-xs font-mono font-bold text-slate-600 dark:text-gray-300">
+          <span class="text-xs font-mono font-bold text-slate-600 dark:text-gray-300 whitespace-nowrap">
             ${mv.docIndices.length} documento(s)
           </span>
         </div>
-        <h5 class="text-sm font-extrabold text-slate-900 dark:text-white break-words">${esc(mv.title)}</h5>
-        <p class="text-[11px] font-mono text-slate-500 dark:text-gray-400 break-all mt-1">
-          Carpeta Nivel 1 ZIP: <strong>${esc(mv.folderName)}/</strong>
-        </p>
-        <p class="text-[11px] text-slate-500 dark:text-gray-400 mt-1 break-words">
-          RFC: <strong class="font-mono">${esc(mv.rfc || '—')}</strong> · Pat/Ad: <strong class="font-mono">${esc(mv.patente || '—')}/${esc(mv.aduana || '—')}</strong>
-        </p>
-        <div class="mt-2 flex flex-wrap gap-1.5 text-[10px] font-mono">
-          ${mv.dateLabel ? `<span class="px-2 py-0.5 rounded bg-sky-100/80 dark:bg-sky-900/40 text-sky-800 dark:text-sky-200"><i class="fa-regular fa-calendar mr-1"></i>${esc(mv.dateLabel)}</span>` : ''}
-          ${mv.materialSummary ? `<span class="px-2 py-0.5 rounded bg-amber-100/80 dark:bg-amber-900/40 text-amber-800 dark:text-amber-200">Material: ${esc(mv.materialSummary)}</span>` : ''}
-          ${hsList.length > 0 ? `<span class="px-2 py-0.5 rounded bg-emerald-100/80 dark:bg-emerald-900/40 text-emerald-800 dark:text-emerald-200">Fracc.: ${esc(hsList.slice(0, 3).join(', '))}</span>` : ''}
+
+        <h5 class="text-base font-extrabold text-slate-900 dark:text-white break-words leading-snug">${esc(mv.title)}</h5>
+
+        ${q ? `
+          <div class="p-2.5 rounded-xl bg-white dark:bg-gray-800/80 border border-slate-200/80 dark:border-gray-700 space-y-1.5">
+            <div class="w-full h-2 rounded-full bg-slate-200 dark:bg-gray-700 overflow-hidden">
+              <div class="h-full rounded-full ${qBarCls}" style="width: ${q.score}%"></div>
+            </div>
+            <div class="text-[11px] ${q.isComplete ? 'text-emerald-700 dark:text-emerald-300 font-semibold' : 'text-amber-800 dark:text-amber-300'} leading-snug break-words">
+              ${q.isComplete
+                ? '✓ Completo al 100% (documentos clave completos y sin alertas).'
+                : `Falta ${q.missingTotalPct}% para 100%: ${esc(q.missingItems.map(it => `${it.label} (+${it.points}%)`).join(' · '))}`}
+            </div>
+          </div>
+        ` : ''}
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          <div class="data-kv-block p-2.5 rounded-xl bg-white dark:bg-gray-800/80 border border-slate-200/80 dark:border-gray-700">
+            <span class="data-kv-label">RFC</span>
+            <strong class="data-kv-value font-mono font-bold">${esc(mv.rfc || '—')}</strong>
+          </div>
+          <div class="data-kv-block p-2.5 rounded-xl bg-white dark:bg-gray-800/80 border border-slate-200/80 dark:border-gray-700">
+            <span class="data-kv-label">Patente / Aduana</span>
+            <strong class="data-kv-value font-mono font-bold">${esc(mv.patente || '—')} / ${esc(mv.aduana || '—')}</strong>
+          </div>
+          ${mv.dateLabel ? `
+            <div class="data-kv-block p-2.5 rounded-xl bg-sky-50/80 dark:bg-sky-950/35 border border-sky-200/80 dark:border-sky-800/70">
+              <span class="data-kv-label text-sky-700 dark:text-sky-300">Fechas detectadas</span>
+              <strong class="data-kv-value font-mono font-bold text-sky-900 dark:text-sky-100">${esc(mv.dateLabel)}</strong>
+            </div>
+          ` : ''}
+          ${mv.materialSummary || hsList.length > 0 ? `
+            <div class="data-kv-block p-2.5 rounded-xl bg-amber-50/80 dark:bg-amber-950/35 border border-amber-200/80 dark:border-amber-800/70">
+              <span class="data-kv-label text-amber-700 dark:text-amber-300">Material / Fracciones</span>
+              <strong class="data-kv-value font-mono font-bold text-amber-900 dark:text-amber-100">${esc([mv.materialSummary, hsList.length > 0 ? 'Fracc. ' + hsList.slice(0, 3).join(', ') : ''].filter(Boolean).join(' · '))}</strong>
+            </div>
+          ` : ''}
         </div>
+
+        <div class="data-kv-block px-3 py-2 rounded-xl bg-white dark:bg-gray-800/80 border border-slate-200/80 dark:border-gray-700">
+          <span class="data-kv-label">Carpeta Nivel 1 (.ZIP)</span>
+          <strong class="data-kv-value font-mono text-xs font-bold">${esc(mv.folderName)}/</strong>
+        </div>
+
         ${filesListHtml ? `
-          <div class="mt-3 max-h-44 overflow-y-auto space-y-1.5 pr-1">
+          <div class="max-h-56 overflow-y-auto space-y-2 pr-1">
             ${filesListHtml}
           </div>
         ` : ''}
       </div>
-      <div class="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-200/70 dark:border-gray-700/70">
-        <button type="button" onclick="abrirVisorPorMovimiento('${esc(mv.id)}')" class="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold cursor-pointer inline-flex items-center gap-1.5 shadow-sm">
-          <i class="fa-solid fa-eye"></i> Visualizar (${esc(mv.shortLabel)})
-        </button>
-        <button type="button" onclick="trabajarMovimientoEnPaso('${esc(mv.id)}', 'cove')" class="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold cursor-pointer inline-flex items-center gap-1 shadow-sm" title="Abrir Generador COVE con los datos de ${esc(mv.shortLabel)}">
-          <i class="fa-solid fa-file-invoice"></i> COVE
-        </button>
-        <button type="button" onclick="trabajarMovimientoEnPaso('${esc(mv.id)}', 'comparator')" class="px-3 py-1.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold cursor-pointer inline-flex items-center gap-1 shadow-sm" title="Abrir Auditoría SAT con los datos de ${esc(mv.shortLabel)}">
-          <i class="fa-solid fa-shield-halved"></i> SAT
-        </button>
-        <button type="button" onclick="seleccionarFiltroMovimientoBuzon('${esc(mv.id)}'); document.getElementById('staging-pipeline-panel')?.scrollIntoView({behavior:'smooth'});" class="px-3 py-1.5 rounded-xl bg-white dark:bg-gray-800 border border-slate-300 dark:border-gray-600 hover:border-blue-500 text-xs font-bold text-slate-700 dark:text-gray-200 cursor-pointer">
-          <i class="fa-solid fa-filter mr-1 text-blue-600"></i> Filtrar
-        </button>
-        <button type="button" onclick="apiDescargarZipOrdenado('${esc(dbId)}', '${esc(mv.id)}')" class="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer">
-          <i class="fa-solid fa-file-zipper mr-1"></i> .ZIP ${esc(mv.shortLabel)}
-        </button>
+
+      <div class="pt-3 border-t border-slate-200/80 dark:border-gray-700/80 space-y-2">
+        <div class="flex flex-wrap items-center gap-2">
+          <button type="button" onclick="abrirVisorPorMovimiento('${esc(mv.id)}')" class="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold cursor-pointer inline-flex items-center gap-1.5 shadow-sm">
+            <i class="fa-solid fa-eye"></i> Visualizar (${esc(mv.shortLabel)})
+          </button>
+          <button type="button" onclick="trabajarMovimientoEnPaso('${esc(mv.id)}', 'cove')" class="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold cursor-pointer inline-flex items-center gap-1.5 shadow-sm" title="Abrir Generador COVE con los datos de ${esc(mv.shortLabel)}">
+            <i class="fa-solid fa-file-invoice"></i> COVE
+          </button>
+          <button type="button" onclick="trabajarMovimientoEnPaso('${esc(mv.id)}', 'comparator')" class="px-3 py-1.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold cursor-pointer inline-flex items-center gap-1.5 shadow-sm" title="Abrir Auditoría SAT con los datos de ${esc(mv.shortLabel)}">
+            <i class="fa-solid fa-shield-halved"></i> SAT
+          </button>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <button type="button" onclick="seleccionarFiltroMovimientoBuzon('${esc(mv.id)}'); document.getElementById('staging-pipeline-panel')?.scrollIntoView({behavior:'smooth'});" class="px-3 py-1.5 rounded-xl bg-white dark:bg-gray-800 border border-slate-300 dark:border-gray-600 hover:border-blue-500 text-xs font-bold text-slate-700 dark:text-gray-200 cursor-pointer">
+            <i class="fa-solid fa-filter mr-1 text-blue-600"></i> Filtrar lista
+          </button>
+          <button type="button" onclick="apiDescargarZipOrdenado('${esc(dbId)}', '${esc(mv.id)}')" class="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer">
+            <i class="fa-solid fa-file-zipper mr-1"></i> Descargar .ZIP ${esc(mv.shortLabel)}
+          </button>
+        </div>
       </div>
     </div>
   `;
@@ -4677,12 +5595,15 @@ function renderMovimientosSeparacionPanel(analysis, dbId) {
         <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5">
           ${badDocs.map(b => `
             <div class="p-3 rounded-xl bg-white/95 dark:bg-gray-900/80 border border-rose-300 dark:border-rose-800 flex items-start justify-between gap-2 min-w-0">
-              <div class="min-w-0 flex-1">
+              <div class="min-w-0 flex-1 space-y-1">
                 <div class="flex items-center gap-1.5 flex-wrap">
                   <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-600 text-white">${esc(b.badgeLabel || 'NO PERTENECE')}</span>
                   <strong class="text-xs font-mono text-rose-900 dark:text-rose-100 break-all">${esc(b.archivo_original)}</strong>
                 </div>
-                <p class="text-[11px] text-rose-700 dark:text-rose-300 mt-1 break-words">${esc((b.reasons || []).map(r => r.text || r).join(' · '))}</p>
+                <p class="text-[11px] text-rose-800 dark:text-rose-200 break-words leading-relaxed">
+                  <strong>¿Por qué no es aceptado?:</strong> ${esc(b.rejectionSummary || (b.reasons || []).map(r => r.text || r).join(' · '))}
+                </p>
+                ${b.rejectionAction ? `<p class="text-[10px] text-slate-600 dark:text-gray-300 break-words"><strong>Acción:</strong> ${esc(b.rejectionAction)}</p>` : ''}
               </div>
               ${Number.isInteger(b.docIndex) && b.docIndex >= 0 ? `
                 <button type="button" onclick="abrirArchivoExpediente(${b.docIndex}, 'ANOMALIES')" class="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold shrink-0 cursor-pointer">
@@ -4741,10 +5662,10 @@ function renderBackendAnalysisDashboard(data) {
   container.innerHTML = `
     <div class="mt-10 space-y-8">
       <!-- 1. CABECERA DE IDENTIDAD ADUANAL Y ACCIÓN ANTI-MULTAS (.ZIP) -->
-      <div class="p-6 sm:p-8 rounded-3xl bg-gradient-to-r from-slate-900 via-sky-950 to-indigo-950 text-white shadow-xl border border-sky-500/30">
-        <div class="flex flex-col xl:flex-row xl:items-center justify-between gap-6">
-          <div class="min-w-0 flex-1">
-            <div class="flex flex-wrap items-center gap-2 mb-2">
+      <div class="p-6 sm:p-8 rounded-3xl bg-gradient-to-r from-slate-900 via-sky-950 to-indigo-950 text-white shadow-xl border border-sky-500/30 space-y-5">
+        <div class="flex flex-col xl:flex-row xl:items-center justify-between gap-5">
+          <div class="min-w-0 flex-1 space-y-2.5">
+            <div class="flex flex-wrap items-center gap-2">
               <span class="px-3 py-1 rounded-full text-xs font-mono font-bold bg-sky-500/20 text-sky-300 border border-sky-400/40">
                 EXPEDIENTE SQLITE #${esc(dbId)}
               </span>
@@ -4755,27 +5676,38 @@ function renderBackendAnalysisDashboard(data) {
               ${scoreVal !== null ? `<span class="px-3 py-1 rounded-full text-xs font-bold ${scoreVal >= 90 ? 'bg-emerald-500 text-white' : scoreVal >= 70 ? 'bg-amber-500 text-black' : 'bg-rose-600 text-white'}">Score Auditoría: ${scoreVal}/100</span>` : ''}
             </div>
             <h3 class="text-lg sm:text-2xl font-extrabold tracking-tight break-words leading-snug">
-              Pedimento: <span class="font-mono text-sky-400">${esc(id.numero_pedimento || 'SIN_PEDIMENTO')}</span>
-              · Clave: <span class="font-mono text-amber-300">${esc(id.cve_pedimento || calc?.cvePedimento || 'DESC')}</span>
-              · RFC: <span class="font-mono text-emerald-300 break-all">${esc(id.rfc || 'SIN_RFC')}</span>
+              Lote analizado: <span class="text-sky-300 font-mono">${esc(data.batchName)}</span>
             </h3>
-            <p class="text-xs sm:text-sm text-gray-300 mt-1.5 break-words leading-relaxed">
-              Patente: <strong class="font-mono">${esc(id.patente || '----')}</strong> ·
-              Aduana: <strong class="font-mono">${esc(id.aduana || '---')}</strong> ·
-              Lote: <strong class="font-mono break-all">${esc(data.batchName)}</strong> ·
-              Nodos: <strong>${nodes.length}</strong> (${dangerNodes.length} alertas críticas / nodos fantasma, ${warnNodes.length} advertencias)
-            </p>
           </div>
 
           <div class="flex flex-wrap items-center gap-3 shrink-0">
-            <button onclick="apiDescargarZipOrdenado('${esc(dbId)}')" class="px-5 py-3.5 rounded-2xl bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-400 hover:to-teal-500 text-white font-extrabold text-xs sm:text-sm shadow-lg shadow-emerald-500/30 flex items-center gap-2 transition-all transform hover:-translate-y-0.5">
+            <button onclick="apiDescargarZipOrdenado('${esc(dbId)}')" class="px-5 py-3 rounded-2xl bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-400 hover:to-teal-500 text-white font-extrabold text-xs sm:text-sm shadow-lg shadow-emerald-500/30 flex items-center gap-2 transition-all transform hover:-translate-y-0.5">
               <i class="fa-solid fa-file-zipper text-base"></i>
               <span>Descargar .ZIP por Movimientos</span>
             </button>
-            <button onclick="navigate('lineage')" class="px-4 py-3.5 rounded-2xl bg-white/10 hover:bg-white/20 border border-white/20 text-white font-bold text-xs sm:text-sm flex items-center gap-2 transition-all">
+            <button onclick="navigate('lineage')" class="px-4 py-3 rounded-2xl bg-white/10 hover:bg-white/20 border border-white/20 text-white font-bold text-xs sm:text-sm flex items-center gap-2 transition-all">
               <i class="fa-solid fa-diagram-project text-sky-400"></i>
               <span>Ver Grafo 4 Columnas</span>
             </button>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3 pt-4 border-t border-white/10 text-xs">
+          <div class="p-3 rounded-2xl bg-white/5 border border-white/10 min-w-0">
+            <span class="block text-[10px] uppercase tracking-wider text-sky-300/80 font-bold">Pedimento y Clave</span>
+            <strong class="block text-sm font-mono text-white mt-0.5 break-words">${esc(id.numero_pedimento || 'SIN_PEDIMENTO')} · ${esc(id.cve_pedimento || calc?.cvePedimento || 'DESC')}</strong>
+          </div>
+          <div class="p-3 rounded-2xl bg-white/5 border border-white/10 min-w-0">
+            <span class="block text-[10px] uppercase tracking-wider text-emerald-300/80 font-bold">RFC Importador</span>
+            <strong class="block text-sm font-mono text-emerald-200 mt-0.5 break-words">${esc(id.rfc || 'SIN_RFC')}</strong>
+          </div>
+          <div class="p-3 rounded-2xl bg-white/5 border border-white/10 min-w-0">
+            <span class="block text-[10px] uppercase tracking-wider text-amber-300/80 font-bold">Patente / Aduana</span>
+            <strong class="block text-sm font-mono text-white mt-0.5 break-words">${esc(id.patente || '----')} / ${esc(id.aduana || '---')}</strong>
+          </div>
+          <div class="p-3 rounded-2xl bg-white/5 border border-white/10 min-w-0">
+            <span class="block text-[10px] uppercase tracking-wider text-slate-300/80 font-bold">Diagnóstico de Nodos</span>
+            <strong class="block text-sm text-white mt-0.5 break-words">${nodes.length} nodos (${dangerNodes.length} críticos · ${warnNodes.length} prev.)</strong>
           </div>
         </div>
       </div>
@@ -4807,77 +5739,85 @@ function renderCalculoAduanalCard(calc) {
   const validaciones = calc.validaciones || [];
 
   return `
-    <div class="p-7 sm:p-8 rounded-3xl bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 shadow-lg space-y-7">
-      <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-5 border-b border-gray-200 dark:border-gray-700">
-        <div>
-          <div class="flex items-center gap-2">
-            <i class="fa-solid fa-calculator text-sky-500 text-lg"></i>
-            <h4 class="text-lg font-extrabold text-gray-900 dark:text-white">
+    <div class="p-6 sm:p-8 rounded-3xl bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 shadow-lg space-y-6">
+      <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-5 border-b border-gray-200 dark:border-gray-700">
+        <div class="space-y-2.5 min-w-0">
+          <div class="flex items-center gap-2.5">
+            <i class="fa-solid fa-calculator text-sky-500 text-lg shrink-0"></i>
+            <h4 class="text-lg font-extrabold text-gray-900 dark:text-white leading-snug">
               Conciliación Aritmética y Liquidación Aduanal (${isExpo ? 'Exportación / Retorno' : 'Importación Art. 65 LA'})
             </h4>
           </div>
-          <p class="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
-            Fuente de cálculo: <strong class="font-mono">${esc(calc.fuenteDatos)}</strong> ·
-            Tipo de Cambio: <strong class="font-mono">${Number(calc.tipoCambio) > 0 ? `$${Number(calc.tipoCambio).toFixed(4)} MXN/USD` : '—'}</strong> ·
-            Incoterms: <strong class="font-mono">${esc((calc.incotermsDetectados || []).join(', ') || '—')}</strong> ·
-            Peso Bruto: <strong class="font-mono">${Number(calc.pesoBrutoKg) > 0 ? `${Number(calc.pesoBrutoKg).toLocaleString('es-MX')} Kg` : '—'}</strong>
-          </p>
+          <div class="flex flex-wrap gap-2 text-xs">
+            <span class="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-gray-900 text-slate-700 dark:text-gray-200 border border-slate-200 dark:border-gray-700">
+              <span class="text-slate-500 dark:text-gray-400">Fuente:</span> <strong class="font-mono">${esc(calc.fuenteDatos)}</strong>
+            </span>
+            <span class="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-gray-900 text-slate-700 dark:text-gray-200 border border-slate-200 dark:border-gray-700">
+              <span class="text-slate-500 dark:text-gray-400">Tipo de Cambio:</span> <strong class="font-mono">${Number(calc.tipoCambio) > 0 ? `$${Number(calc.tipoCambio).toFixed(4)} MXN/USD` : '—'}</strong>
+            </span>
+            <span class="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-gray-900 text-slate-700 dark:text-gray-200 border border-slate-200 dark:border-gray-700">
+              <span class="text-slate-500 dark:text-gray-400">Incoterms:</span> <strong class="font-mono">${esc((calc.incotermsDetectados || []).join(', ') || '—')}</strong>
+            </span>
+            <span class="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-gray-900 text-slate-700 dark:text-gray-200 border border-slate-200 dark:border-gray-700">
+              <span class="text-slate-500 dark:text-gray-400">Peso Bruto:</span> <strong class="font-mono">${Number(calc.pesoBrutoKg) > 0 ? `${Number(calc.pesoBrutoKg).toLocaleString('es-MX')} Kg` : '—'}</strong>
+            </span>
+          </div>
         </div>
-        <span class="px-3 py-1.5 rounded-xl text-xs font-mono font-bold ${calc.estadoAritmetico === 'CONCILIADO_100' ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/50 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-700' : 'bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-300 border border-amber-300 dark:border-amber-700'}">
+        <span class="px-3.5 py-1.5 rounded-xl text-xs font-mono font-bold self-start lg:self-center shrink-0 ${calc.estadoAritmetico === 'CONCILIADO_100' ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/50 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-700' : 'bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-300 border border-amber-300 dark:border-amber-700'}">
           ${esc(calc.estadoAritmetico)}
         </span>
       </div>
 
       <!-- KPIs Financieros (en blanco '—' cuando un procedimiento no declara cantidad) -->
-      <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-5 gap-4">
-        <div class="p-4 rounded-2xl bg-gray-50 dark:bg-gray-900/70 border border-gray-200 dark:border-gray-700 min-w-0 flex flex-col justify-between gap-1.5">
-          <span class="text-[11px] font-bold uppercase text-gray-400 leading-snug">Facturas (505) vs Partidas (551)</span>
-          <div class="text-sm sm:text-base font-extrabold font-mono text-gray-900 dark:text-white break-words leading-snug">${fmtMoneyOrBlank(calc.valorFacturasUsd, 'USD')}</div>
-          <span class="text-[11px] text-gray-500 break-words leading-snug">${Number(calc.valorPartidasUsd) > 0 ? `Partidas: ${fmtMoney(calc.valorPartidasUsd, 'USD')} (${calc.totalPartidas551} ítems)` : 'Sin partidas valoradas'}</span>
+      <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+        <div class="p-5 rounded-2xl bg-gray-50 dark:bg-gray-900/70 border border-gray-200 dark:border-gray-700 min-w-0 flex flex-col justify-between gap-2">
+          <span class="text-xs font-bold uppercase text-gray-500 dark:text-gray-400 leading-snug">Facturas (505) vs Partidas (551)</span>
+          <div class="text-base sm:text-lg font-extrabold font-mono text-gray-900 dark:text-white break-words leading-snug">${fmtMoneyOrBlank(calc.valorFacturasUsd, 'USD')}</div>
+          <span class="text-xs text-gray-600 dark:text-gray-300 break-words leading-snug">${Number(calc.valorPartidasUsd) > 0 ? `Partidas: ${fmtMoney(calc.valorPartidasUsd, 'USD')} (${calc.totalPartidas551} ítems)` : 'Sin partidas valoradas'}</span>
         </div>
 
-        <div class="p-4 rounded-2xl bg-sky-50/60 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800/60 min-w-0 flex flex-col justify-between gap-1.5">
-          <span class="text-[11px] font-bold uppercase text-sky-600 dark:text-sky-400 leading-snug">Valor Comercial</span>
-          <div class="text-sm sm:text-base font-extrabold font-mono text-gray-900 dark:text-white break-words leading-snug">${fmtMoneyOrBlank(calc.valorComercialMxn, 'MXN')}</div>
-          <span class="text-[11px] text-gray-500 break-words leading-snug">${Number(calc.valorComercialMxn) > 0 ? (isExpo ? 'Base legal de Exportación' : 'Precio pagado / por pagar') : 'Sin cantidad declarada'}</span>
+        <div class="p-5 rounded-2xl bg-sky-50/60 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800/60 min-w-0 flex flex-col justify-between gap-2">
+          <span class="text-xs font-bold uppercase text-sky-700 dark:text-sky-400 leading-snug">Valor Comercial</span>
+          <div class="text-base sm:text-lg font-extrabold font-mono text-gray-900 dark:text-white break-words leading-snug">${fmtMoneyOrBlank(calc.valorComercialMxn, 'MXN')}</div>
+          <span class="text-xs text-gray-600 dark:text-gray-300 break-words leading-snug">${Number(calc.valorComercialMxn) > 0 ? (isExpo ? 'Base legal de Exportación' : 'Precio pagado / por pagar') : 'Sin cantidad declarada'}</span>
         </div>
 
-        <div class="p-4 rounded-2xl bg-amber-50/60 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 min-w-0 flex flex-col justify-between gap-1.5">
-          <span class="text-[11px] font-bold uppercase text-amber-600 dark:text-amber-400 leading-snug">Incrementables Art. 65</span>
-          <div class="text-sm sm:text-base font-extrabold font-mono text-gray-900 dark:text-white break-words leading-snug">${fmtMoneyOrBlank(calc.totalIncrementablesMxn, 'MXN')}</div>
-          <span class="text-[11px] text-gray-500 break-words leading-snug">${Number(calc.totalIncrementablesMxn) > 0 ? `Flete: ${fmtMoneyOrBlank(calc.fletesMxn, 'MXN')} · Seg: ${fmtMoneyOrBlank(calc.segurosMxn, 'MXN')}` : 'Sin incrementables'}</span>
+        <div class="p-5 rounded-2xl bg-amber-50/60 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 min-w-0 flex flex-col justify-between gap-2">
+          <span class="text-xs font-bold uppercase text-amber-700 dark:text-amber-400 leading-snug">Incrementables Art. 65</span>
+          <div class="text-base sm:text-lg font-extrabold font-mono text-gray-900 dark:text-white break-words leading-snug">${fmtMoneyOrBlank(calc.totalIncrementablesMxn, 'MXN')}</div>
+          <span class="text-xs text-gray-600 dark:text-gray-300 break-words leading-snug">${Number(calc.totalIncrementablesMxn) > 0 ? `Flete: ${fmtMoneyOrBlank(calc.fletesMxn, 'MXN')} · Seguro: ${fmtMoneyOrBlank(calc.segurosMxn, 'MXN')}` : 'Sin incrementables'}</span>
         </div>
 
-        <div class="p-4 rounded-2xl bg-indigo-50/60 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800/60 min-w-0 flex flex-col justify-between gap-1.5">
-          <span class="text-[11px] font-bold uppercase text-indigo-600 dark:text-indigo-400 leading-snug">Valor en Aduana</span>
-          <div class="text-sm sm:text-base font-extrabold font-mono text-gray-900 dark:text-white break-words leading-snug">${fmtMoneyOrBlank(calc.valorAduanaMxn, 'MXN')}</div>
-          <span class="text-[11px] text-gray-500 break-words leading-snug">${isExpo ? 'Exento en Exportación' : (Number(calc.valorAduanaMxn) > 0 ? 'Comercial + Incrementables' : 'Sin base gravable')}</span>
+        <div class="p-5 rounded-2xl bg-indigo-50/60 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800/60 min-w-0 flex flex-col justify-between gap-2">
+          <span class="text-xs font-bold uppercase text-indigo-700 dark:text-indigo-400 leading-snug">Valor en Aduana</span>
+          <div class="text-base sm:text-lg font-extrabold font-mono text-gray-900 dark:text-white break-words leading-snug">${fmtMoneyOrBlank(calc.valorAduanaMxn, 'MXN')}</div>
+          <span class="text-xs text-gray-600 dark:text-gray-300 break-words leading-snug">${isExpo ? 'Exento en Exportación' : (Number(calc.valorAduanaMxn) > 0 ? 'Comercial + Incrementables' : 'Sin base gravable')}</span>
         </div>
 
-        <div class="p-4 rounded-2xl min-w-0 flex flex-col justify-between gap-1.5 ${calc.exposicionMultasMxn > 0 ? 'bg-rose-50/70 dark:bg-rose-950/30 border border-rose-300 dark:border-rose-800' : 'bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800'}">
-          <span class="text-[11px] font-bold uppercase leading-snug ${calc.exposicionMultasMxn > 0 ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-600 dark:text-emerald-400'}">Contribuciones / Riesgo</span>
-          <div class="text-sm sm:text-base font-extrabold font-mono text-gray-900 dark:text-white break-words leading-snug">${fmtMoneyOrBlank(calc.totalContribucionesMxn, 'MXN')}</div>
-          <span class="text-[11px] break-words leading-snug ${calc.exposicionMultasMxn > 0 ? 'text-rose-600 dark:text-rose-300 font-bold' : 'text-emerald-600 dark:text-emerald-300'}">
+        <div class="p-5 rounded-2xl min-w-0 flex flex-col justify-between gap-2 sm:col-span-2 lg:col-span-2 ${calc.exposicionMultasMxn > 0 ? 'bg-rose-50/70 dark:bg-rose-950/30 border border-rose-300 dark:border-rose-800' : 'bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800'}">
+          <span class="text-xs font-bold uppercase leading-snug ${calc.exposicionMultasMxn > 0 ? 'text-rose-700 dark:text-rose-400' : 'text-emerald-700 dark:text-emerald-400'}">Contribuciones y Exposición a Multas</span>
+          <div class="text-base sm:text-lg font-extrabold font-mono text-gray-900 dark:text-white break-words leading-snug">${fmtMoneyOrBlank(calc.totalContribucionesMxn, 'MXN')}</div>
+          <span class="text-xs break-words leading-snug ${calc.exposicionMultasMxn > 0 ? 'text-rose-700 dark:text-rose-300 font-bold' : 'text-emerald-700 dark:text-emerald-300'}">
             ${calc.exposicionMultasMxn > 0 ? `Multa expuesta: ${fmtMoney(calc.exposicionMultasMxn, 'MXN')}` : 'Sin multas detectadas'}
           </span>
         </div>
       </div>
 
       <!-- Tabla de Validaciones Matemáticas y Cotejos Documentales (validaciones[]) -->
-      <div class="grid grid-cols-1 xl:grid-cols-3 gap-6">
-        <div class="xl:col-span-2 min-w-0">
+      <div class="grid grid-cols-1 gap-6">
+        <div class="min-w-0">
           <h5 class="text-xs font-extrabold uppercase tracking-wider text-gray-500 dark:text-gray-400 mb-3">
             Validaciones Matemáticas y Cotejo Cruzado (${validaciones.length} reglas ejecutadas)
           </h5>
           <div class="overflow-x-auto rounded-2xl border border-gray-200 dark:border-gray-700">
-            <table class="w-full text-xs text-left">
-              <thead class="bg-gray-100 dark:bg-gray-900 text-gray-600 dark:text-gray-300 uppercase">
+            <table class="w-full min-w-[700px] text-xs sm:text-[13px] text-left">
+              <thead class="bg-gray-100 dark:bg-gray-900 text-gray-600 dark:text-gray-300 uppercase text-[11px]">
                 <tr>
                   <th class="py-3.5 px-4">Regla / Fórmula</th>
-                  <th class="py-3.5 px-4 text-right">Esperado</th>
-                  <th class="py-3.5 px-4 text-right">Declarado</th>
-                  <th class="py-3.5 px-4 text-right">Diferencia</th>
-                  <th class="py-3.5 px-4 text-center">Estado</th>
+                  <th class="py-3.5 px-4 text-right whitespace-nowrap">Esperado</th>
+                  <th class="py-3.5 px-4 text-right whitespace-nowrap">Declarado</th>
+                  <th class="py-3.5 px-4 text-right whitespace-nowrap">Diferencia</th>
+                  <th class="py-3.5 px-4 text-center whitespace-nowrap">Estado</th>
                 </tr>
               </thead>
               <tbody class="divide-y divide-gray-200 dark:divide-gray-700">
@@ -4885,16 +5825,16 @@ function renderCalculoAduanalCard(calc) {
                   <tr><td colspan="5" class="py-5 px-4 text-center text-gray-500">Sin registros numéricos M3 o XML suficientes para validaciones aritméticas.</td></tr>
                 ` : validaciones.map(v => `
                   <tr class="hover:bg-gray-50 dark:hover:bg-gray-800/50">
-                    <td class="py-3.5 px-4">
-                      <div class="font-bold text-gray-900 dark:text-white">${esc(v.nombre)}</div>
-                      <div class="font-mono text-[11px] text-sky-600 dark:text-sky-400">${esc(v.formula)}</div>
-                      <div class="text-[11px] text-gray-500 dark:text-gray-400 mt-1">${esc(v.detalle)}</div>
+                    <td class="py-3.5 px-4 align-top">
+                      <div class="font-bold text-gray-900 dark:text-white leading-snug">${esc(v.nombre)}</div>
+                      <div class="font-mono text-xs text-sky-700 dark:text-sky-400 mt-0.5">${esc(v.formula)}</div>
+                      <div class="text-xs text-gray-600 dark:text-gray-300 mt-1 leading-relaxed">${esc(v.detalle)}</div>
                     </td>
-                    <td class="py-3.5 px-4 text-right font-mono">${Number(v.valorEsperado || 0).toLocaleString('es-MX', { minimumFractionDigits: 2 })} ${esc(v.moneda)}</td>
-                    <td class="py-3.5 px-4 text-right font-mono">${Number(v.valorDeclarado || 0).toLocaleString('es-MX', { minimumFractionDigits: 2 })} ${esc(v.moneda)}</td>
-                    <td class="py-3.5 px-4 text-right font-mono ${v.diferencia > v.tolerancia ? 'text-rose-600 font-bold' : 'text-gray-500'}">${Number(v.diferencia || 0).toLocaleString('es-MX', { minimumFractionDigits: 2 })}</td>
-                    <td class="py-3.5 px-4 text-center">
-                      <span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${v.cumple ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/50 dark:text-emerald-300' : 'bg-rose-100 text-rose-800 dark:bg-rose-900/50 dark:text-rose-300'}">
+                    <td class="py-3.5 px-4 text-right font-mono whitespace-nowrap align-top">${Number(v.valorEsperado || 0).toLocaleString('es-MX', { minimumFractionDigits: 2 })} ${esc(v.moneda)}</td>
+                    <td class="py-3.5 px-4 text-right font-mono whitespace-nowrap align-top">${Number(v.valorDeclarado || 0).toLocaleString('es-MX', { minimumFractionDigits: 2 })} ${esc(v.moneda)}</td>
+                    <td class="py-3.5 px-4 text-right font-mono whitespace-nowrap align-top ${v.diferencia > v.tolerancia ? 'text-rose-600 font-bold' : 'text-gray-500'}">${Number(v.diferencia || 0).toLocaleString('es-MX', { minimumFractionDigits: 2 })}</td>
+                    <td class="py-3.5 px-4 text-center align-top whitespace-nowrap">
+                      <span class="px-2.5 py-1 rounded-full text-[11px] font-bold ${v.cumple ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/50 dark:text-emerald-300' : 'bg-rose-100 text-rose-800 dark:bg-rose-900/50 dark:text-rose-300'}">
                         ${v.cumple ? '✓ CUMPLE' : '✕ ALERTA'}
                       </span>
                     </td>
@@ -4911,11 +5851,11 @@ function renderCalculoAduanalCard(calc) {
             Liquidación de Contribuciones (${contribuciones.length})
           </h5>
           <div class="overflow-x-auto rounded-2xl border border-gray-200 dark:border-gray-700">
-            <table class="w-full text-xs text-left">
-              <thead class="bg-gray-100 dark:bg-gray-900 text-gray-600 dark:text-gray-300 uppercase">
+            <table class="w-full text-xs sm:text-[13px] text-left">
+              <thead class="bg-gray-100 dark:bg-gray-900 text-gray-600 dark:text-gray-300 uppercase text-[11px]">
                 <tr>
                   <th class="py-3.5 px-4">Sigla / Concepto</th>
-                  <th class="py-3.5 px-4 text-right">Monto MXN</th>
+                  <th class="py-3.5 px-4 text-right whitespace-nowrap">Monto MXN</th>
                 </tr>
               </thead>
               <tbody class="divide-y divide-gray-200 dark:divide-gray-700">
@@ -4924,10 +5864,10 @@ function renderCalculoAduanalCard(calc) {
                 ` : contribuciones.map(c => `
                   <tr>
                     <td class="py-3.5 px-4">
-                      <span class="font-mono font-bold text-sky-600 dark:text-sky-400">[${esc(c.clave)}] ${esc(c.sigla)}</span>
-                      <div class="text-[11px] text-gray-500">${esc(c.nombre)}</div>
+                      <span class="font-mono font-bold text-sky-700 dark:text-sky-400">[${esc(c.clave)}] ${esc(c.sigla)}</span>
+                      <div class="text-xs text-gray-600 dark:text-gray-300 mt-0.5">${esc(c.nombre)}</div>
                     </td>
-                    <td class="py-3.5 px-4 text-right font-mono font-bold text-gray-900 dark:text-white">
+                    <td class="py-3.5 px-4 text-right font-mono font-bold text-gray-900 dark:text-white whitespace-nowrap">
                       ${fmtMoney(c.montoMxn, 'MXN')}
                     </td>
                   </tr>
@@ -4949,99 +5889,112 @@ function renderEstructuraOrdenadaCard(estructura, dbId, analysis = null) {
   const badCount = analysis?.stats?.badDocsCount || 0;
   const movCount = analysis?.stats?.totalMovements || 1;
 
+  const _splitZipPathVisual = (fullPath) => {
+    const cleanP = String(fullPath || '').replace(/^\/+/, '');
+    const parts = cleanP.split('/').filter(Boolean);
+    if (parts.length <= 1) return { top: '', rest: cleanP };
+    return { top: parts[0], rest: parts.slice(1).join('/') };
+  };
+
   return `
-    <div class="p-7 sm:p-8 rounded-3xl bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 shadow-lg">
+    <div class="p-6 sm:p-8 rounded-3xl bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 shadow-lg">
       <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-5 mb-5 border-b border-gray-200 dark:border-gray-700">
-        <div>
-          <h4 class="text-base font-extrabold text-gray-900 dark:text-white flex items-center gap-2">
+        <div class="space-y-1 min-w-0">
+          <h4 class="text-base sm:text-lg font-extrabold text-gray-900 dark:text-white flex items-center gap-2 flex-wrap">
             <i class="fa-solid fa-folder-tree text-amber-500"></i>
-            Plan .ZIP Nivel 1 por Movimientos (${movCount} mov. · ${estructura.length + zeroDocs.length} archivos${badCount > 0 ? ` · ${badCount} en rojo` : ''})
+            <span>Plan .ZIP Nivel 1 por Movimientos (${movCount} mov. · ${estructura.length + zeroDocs.length} archivos${badCount > 0 ? ` · ${badCount} en rojo` : ''})</span>
           </h4>
-          <p class="text-xs text-gray-500 dark:text-gray-400">
-            Primera separación por carpeta de movimiento (<code>MOV_01_...</code>, <code>MOV_02_...</code>) y subcarpetas normativas dentro de cada movimiento.
+          <p class="text-xs sm:text-[13px] text-gray-600 dark:text-gray-300 leading-relaxed">
+            Primera separación por carpeta de movimiento (<code class="font-mono">MOV_01_...</code>, <code class="font-mono">MOV_02_...</code>) y subcarpetas normativas dentro de cada movimiento.
           </p>
         </div>
-        <button onclick="apiDescargarZipOrdenado('${esc(dbId)}')" class="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold flex items-center gap-2 shrink-0">
+        <button onclick="apiDescargarZipOrdenado('${esc(dbId)}')" class="px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold flex items-center gap-2 shrink-0 cursor-pointer">
           <i class="fa-solid fa-download"></i> Exportar .ZIP por Movimientos (${estructura.length})
         </button>
       </div>
 
-      <div class="overflow-x-auto">
-        <table class="w-full text-xs text-left">
-          <thead class="bg-gray-100 dark:bg-gray-900 text-gray-600 dark:text-gray-300 uppercase">
+      <div class="overflow-x-auto rounded-2xl border border-gray-200 dark:border-gray-700">
+        <table class="w-full min-w-[860px] text-xs sm:text-[13px] text-left">
+          <thead class="bg-gray-100 dark:bg-gray-900 text-gray-600 dark:text-gray-300 uppercase text-[11px]">
             <tr>
-              <th class="py-3.5 px-4">#</th>
-              <th class="py-3.5 px-4">Movimiento</th>
-              <th class="py-3.5 px-4">Archivo Original</th>
-              <th class="py-3.5 px-4">Fecha / Material</th>
-              <th class="py-3.5 px-4">Clase ML (.joblib)</th>
-              <th class="py-3.5 px-4">Confianza</th>
-              <th class="py-3.5 px-4">Ruta .ZIP (Mov. / Carpeta Normativa)</th>
-              <th class="py-3.5 px-4">SHA-256 / Bóveda</th>
-              <th class="py-3.5 px-4 text-right">Acción</th>
+              <th class="py-3.5 px-4 whitespace-nowrap">Mov. / #</th>
+              <th class="py-3.5 px-4">Documento y Archivo</th>
+              <th class="py-3.5 px-4">Fecha y Material</th>
+              <th class="py-3.5 px-4">Clasificación ML</th>
+              <th class="py-3.5 px-4">Carpeta Destino .ZIP</th>
+              <th class="py-3.5 px-4 text-right whitespace-nowrap">Acción</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-gray-200 dark:divide-gray-700">
             ${estructura.map((doc, idx) => {
-              const metaItem = docMetaByIndex[idx];
-              const isBad = Boolean(metaItem?.isBad);
-              const movLabel = metaItem?.movementLabel || 'MOV 01';
-              const movColor = metaItem?.movementColor || 'sky';
-              const zipPath = metaItem?.zipPathByMovement || doc.ruta_destino_zip;
-              const rowCls = isBad
-                ? 'bg-rose-50/90 dark:bg-rose-950/40 border-l-4 border-rose-500 hover:bg-rose-100/80 dark:hover:bg-rose-950/60'
-                : 'hover:bg-gray-50 dark:hover:bg-gray-800/50';
+    const metaItem = docMetaByIndex[idx];
+    const isBad = Boolean(metaItem?.isBad);
+    const movLabel = metaItem?.movementLabel || 'MOV 01';
+    const movColor = metaItem?.movementColor || 'sky';
+    const zipPath = metaItem?.zipPathByMovement || doc.ruta_destino_zip;
+    const zipSplit = _splitZipPathVisual(zipPath);
+    const rowCls = isBad
+      ? 'bg-rose-50/90 dark:bg-rose-950/40 border-l-4 border-rose-500 hover:bg-rose-100/80 dark:hover:bg-rose-950/60'
+      : 'hover:bg-gray-50 dark:hover:bg-gray-800/50';
 
-              return `
+    return `
               <tr class="${rowCls}">
-                <td class="py-3.5 px-4 font-mono ${isBad ? 'text-rose-700 dark:text-rose-300 font-bold' : 'text-gray-400'} whitespace-nowrap">${doc.index}</td>
-                <td class="py-3.5 px-4 whitespace-nowrap">
-                  <span class="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold ${_movBadgeClasses(movColor)}">${esc(movLabel)}</span>
+                <td class="py-4 px-4 align-top whitespace-nowrap">
+                  <span class="px-2.5 py-0.5 rounded-full text-[11px] font-mono font-bold ${_movBadgeClasses(movColor)}">${esc(movLabel)}</span>
+                  <div class="font-mono text-[11px] mt-1.5 ${isBad ? 'text-rose-700 dark:text-rose-300 font-bold' : 'text-gray-500'}">#${doc.index}</div>
                 </td>
-                <td class="py-3.5 px-4 font-mono font-semibold ${isBad ? 'text-rose-900 dark:text-rose-100' : 'text-gray-900 dark:text-white'} break-all min-w-[160px]">
-                  ${esc(doc.archivo_original)} <span class="text-gray-400 whitespace-nowrap">(${doc.peso_kb} KB)</span>
-                  ${isBad ? `<div class="text-[11px] font-sans font-bold text-rose-700 dark:text-rose-300 mt-1 break-words">${esc((metaItem.reasons || []).map(r => r.text || r).join(' · '))}</div>` : ''}
+                <td class="py-4 px-4 align-top min-w-[220px]">
+                  <div class="font-bold ${isBad ? 'text-rose-900 dark:text-rose-100' : 'text-gray-900 dark:text-white'} leading-snug">${esc(doc.nombre_amigable)}</div>
+                  <div class="font-mono text-xs ${isBad ? 'text-rose-800 dark:text-rose-200' : 'text-slate-700 dark:text-gray-200'} break-words mt-1">
+                    ${esc(doc.archivo_original)} <span class="text-gray-500 whitespace-nowrap">(${doc.peso_kb} KB)</span>
+                  </div>
+                  ${isBad ? `<div class="text-xs font-semibold text-rose-700 dark:text-rose-300 mt-1.5 leading-relaxed break-words"><strong>¿Por qué no es aceptado?:</strong> ${esc(metaItem.rejectionSummary || (metaItem.reasons || []).map(r => r.text || r).join(' · '))}</div>` : ''}
                 </td>
-                <td class="py-3.5 px-4 min-w-[155px] text-[11px]">
-                  <div class="font-mono font-semibold text-gray-800 dark:text-gray-200">${esc(metaItem?.detectedDate || 'Sin fecha')}</div>
-                  ${metaItem?.materialPreview ? `<div class="font-mono text-[10px] text-amber-700 dark:text-amber-300 mt-0.5 break-words">${esc(metaItem.materialPreview)}</div>` : ''}
-                  ${metaItem?.matchSummary && !isBad ? `<div class="text-[10px] text-emerald-700 dark:text-emerald-300 mt-0.5 break-words">${esc(metaItem.matchSummary)}</div>` : ''}
+                <td class="py-4 px-4 align-top min-w-[175px]">
+                  <div class="font-mono text-xs font-bold text-gray-800 dark:text-gray-100">${esc(metaItem?.detectedDate || 'Sin fecha')}</div>
+                  ${metaItem?.materialPreview ? `<div class="font-mono text-[11px] text-amber-800 dark:text-amber-300 mt-1 break-words leading-snug">${esc(metaItem.materialPreview)}</div>` : ''}
+                  ${metaItem?.matchSummary && !isBad ? `<div class="text-[11px] text-emerald-700 dark:text-emerald-300 mt-1 break-words leading-snug">${esc(metaItem.matchSummary)}</div>` : ''}
                 </td>
-                <td class="py-3.5 px-4 min-w-[150px]">
-                  <span class="px-2 py-0.5 rounded ${isBad ? 'bg-rose-600 text-white' : 'bg-sky-100 text-sky-800 dark:bg-sky-900/50 dark:text-sky-300'} font-mono font-bold text-[10px] break-all inline-block">${isBad ? esc(metaItem.badgeLabel || 'NO PERTENECE') : esc(doc.clase_documento)}</span>
-                  <div class="text-[11px] text-gray-500 mt-0.5 break-words">${esc(doc.nombre_amigable)}</div>
+                <td class="py-4 px-4 align-top min-w-[170px]">
+                  <span class="px-2 py-0.5 rounded ${isBad ? 'bg-rose-600 text-white' : 'bg-sky-100 text-sky-800 dark:bg-sky-900/50 dark:text-sky-300'} font-mono font-bold text-[11px] break-words inline-block">${isBad ? esc(metaItem.badgeLabel || 'NO PERTENECE') : esc(doc.clase_documento)}</span>
+                  <div class="font-mono text-xs font-bold mt-1.5 ${isBad ? 'text-rose-600 dark:text-rose-300' : 'text-emerald-600 dark:text-emerald-400'}">${doc.confianza_pct}% confianza</div>
                 </td>
-                <td class="py-3.5 px-4 font-mono font-bold ${isBad ? 'text-rose-600 dark:text-rose-300' : 'text-emerald-600 dark:text-emerald-400'} whitespace-nowrap">${doc.confianza_pct}%</td>
-                <td class="py-3.5 px-4 font-mono text-[11px] ${isBad ? 'text-rose-700 dark:text-rose-300 font-bold' : 'text-amber-700 dark:text-amber-300'} break-all min-w-[200px]">${esc(zipPath)}</td>
-                <td class="py-3.5 px-4 font-mono text-[10px] text-gray-500 whitespace-nowrap" title="${esc(doc.sha256)}">
-                  ${esc((doc.sha256 || '').slice(0, 12))}...
-                  <span class="block text-[9px] text-emerald-600 dark:text-emerald-400">${esc(doc.origen_contenido || 'SQLITE_BLOB')}</span>
+                <td class="py-4 px-4 align-top font-mono text-xs min-w-[230px]">
+                  ${zipSplit.top ? `<div class="font-bold ${isBad ? 'text-rose-800 dark:text-rose-200' : 'text-slate-900 dark:text-white'} break-words">${esc(zipSplit.top)}/</div>` : ''}
+                  <div class="text-[11px] ${isBad ? 'text-rose-700 dark:text-rose-300' : 'text-amber-700 dark:text-amber-300'} break-words leading-relaxed mt-0.5">${esc(zipSplit.rest)}</div>
                 </td>
-                <td class="py-3.5 px-4 text-right">
-                  <button type="button" onclick="abrirArchivoExpediente(${idx}, '${esc(metaItem?.movementId || 'MOV_1')}')" class="px-2.5 py-1.5 rounded-lg ${isBad ? 'bg-rose-600 hover:bg-rose-700' : 'bg-blue-600 hover:bg-blue-700'} text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap">
+                <td class="py-4 px-4 align-top text-right whitespace-nowrap">
+                  <button type="button" onclick="abrirArchivoExpediente(${idx}, '${esc(metaItem?.movementId || 'MOV_1')}')" class="px-3 py-1.5 rounded-lg ${isBad ? 'bg-rose-600 hover:bg-rose-700' : 'bg-blue-600 hover:bg-blue-700'} text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors">
                     <i class="fa-solid fa-eye"></i>
                     <span>Abrir</span>
                   </button>
+                  <div class="font-mono text-[10px] text-gray-500 mt-1.5" title="${esc(doc.sha256)}">${esc((doc.sha256 || '').slice(0, 10))}...</div>
                 </td>
               </tr>
               `;
-            }).join('')}
-            ${zeroDocs.map(zm => `
+  }).join('')}
+            ${zeroDocs.map(zm => {
+    const zmSplit = _splitZipPathVisual(zm.zipPathByMovement);
+    return `
               <tr class="bg-rose-50/90 dark:bg-rose-950/40 border-l-4 border-rose-500">
-                <td class="py-3.5 px-4 font-mono text-rose-700 dark:text-rose-300 font-bold whitespace-nowrap">—</td>
-                <td class="py-3.5 px-4 whitespace-nowrap"><span class="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-rose-600 text-white">${esc(zm.movementLabel)}</span></td>
-                <td class="py-3.5 px-4 font-mono font-semibold text-rose-900 dark:text-rose-100 break-all min-w-[160px]">
-                  ${esc(zm.archivo_original)} <span class="text-rose-500 whitespace-nowrap">(0.0 KB)</span>
-                  <div class="text-[11px] font-sans font-bold text-rose-700 dark:text-rose-300 mt-1 break-words">${esc((zm.reasons || []).map(r => r.text || r).join(' · '))}</div>
+                <td class="py-4 px-4 align-top whitespace-nowrap">
+                  <span class="px-2.5 py-0.5 rounded-full text-[11px] font-mono font-bold bg-rose-600 text-white">${esc(zm.movementLabel)}</span>
                 </td>
-                <td class="py-3.5 px-4 font-mono text-[11px] text-rose-700">0 bytes</td>
-                <td class="py-3.5 px-4"><span class="px-2 py-0.5 rounded bg-rose-600 text-white font-mono font-bold text-[10px]">${esc(zm.badgeLabel)}</span></td>
-                <td class="py-3.5 px-4 font-mono font-bold text-rose-600 whitespace-nowrap">0%</td>
-                <td class="py-3.5 px-4 font-mono text-[11px] text-rose-700 dark:text-rose-300 font-bold break-all">${esc(zm.zipPathByMovement)}</td>
-                <td class="py-3.5 px-4 font-mono text-[10px] text-rose-500">LOCAL_0KB</td>
-                <td class="py-3.5 px-4 text-right text-[11px] font-mono text-rose-600">Sin bytes</td>
+                <td class="py-4 px-4 align-top min-w-[220px]">
+                  <div class="font-bold text-rose-900 dark:text-rose-100 leading-snug">${esc(zm.nombre_amigable)}</div>
+                  <div class="font-mono text-xs text-rose-800 dark:text-rose-200 break-words mt-1">${esc(zm.archivo_original)} <span class="text-rose-600">(0.0 KB)</span></div>
+                  <div class="text-xs font-semibold text-rose-700 dark:text-rose-300 mt-1.5 leading-relaxed break-words"><strong>¿Por qué no es aceptado?:</strong> ${esc(zm.rejectionSummary || (zm.reasons || []).map(r => r.text || r).join(' · '))}</div>
+                </td>
+                <td class="py-4 px-4 align-top font-mono text-xs text-rose-700 dark:text-rose-300">0 bytes</td>
+                <td class="py-4 px-4 align-top"><span class="px-2 py-0.5 rounded bg-rose-600 text-white font-mono font-bold text-[11px]">${esc(zm.badgeLabel)}</span></td>
+                <td class="py-4 px-4 align-top font-mono text-xs text-rose-700 dark:text-rose-300 break-words">
+                  ${zmSplit.top ? `<div class="font-bold">${esc(zmSplit.top)}/</div>` : ''}
+                  <div class="text-[11px] leading-relaxed">${esc(zmSplit.rest)}</div>
+                </td>
+                <td class="py-4 px-4 align-top text-right text-xs font-mono text-rose-600 whitespace-nowrap">Sin bytes</td>
               </tr>
-            `).join('')}
+              `;
+  }).join('')}
           </tbody>
         </table>
       </div>
@@ -5096,6 +6049,21 @@ function renderSemanticGraph4Columns(data) {
   const svgHeight = Math.max(540, maxY + 150);
   const svgWidth = 1480;
 
+  const gv = BACKEND_STATE.graphView || (BACKEND_STATE.graphView = {
+    scale: 1, minScale: 0.15, maxScale: 2.2, panX: 0, panY: 0,
+    contentWidth: svgWidth, contentHeight: svgHeight,
+    needsInitialFit: true, userInteracted: false, isExpanded: false,
+    inspectorCollapsed: false, lastContextKey: null, _suppressClickUntil: 0
+  });
+  const contextKey = `${dbId || 'local'}::${ctx?.movementId || 'ALL'}::${nodes.length}::${svgHeight}`;
+  if (contextKey !== gv.lastContextKey) {
+    gv.needsInitialFit = true;
+    gv.userInteracted = false;
+    gv.lastContextKey = contextKey;
+  }
+  gv.contentWidth = svgWidth;
+  gv.contentHeight = svgHeight;
+
   const nodeMap = {};
   nodes.forEach(n => { nodeMap[n.id] = n; });
 
@@ -5142,15 +6110,16 @@ function renderSemanticGraph4Columns(data) {
     const borderClass = isPhantom
       ? 'border-rose-500 bg-rose-950/90 text-rose-100 shadow-rose-500/30 border-dashed'
       : isWarn
-      ? 'border-amber-400 bg-slate-900/95 text-amber-100 shadow-amber-500/20'
-      : 'border-emerald-500/70 bg-slate-900/95 text-white shadow-sky-500/10';
+        ? 'border-amber-400 bg-slate-900/95 text-amber-100 shadow-amber-500/20'
+        : 'border-emerald-500/70 bg-slate-900/95 text-white shadow-sky-500/10';
 
     const ringClass = isSelected ? 'ring-4 ring-sky-400 scale-[1.03]' : '';
 
     return `
       <div onclick="selectGraphNode('${esc(n.id)}')"
+           data-graph-node-id="${esc(n.id)}"
            style="left: ${Number(n.x)}px; top: ${Number(n.y)}px; width: 260px;"
-           class="absolute p-3.5 rounded-2xl border-2 ${borderClass} ${ringClass} shadow-lg cursor-pointer transition-all hover:scale-[1.02] select-none z-10">
+           class="graph-node-card absolute p-3.5 rounded-2xl border-2 ${borderClass} ${ringClass} shadow-lg cursor-pointer transition-all hover:scale-[1.02] select-none z-10">
         <div class="flex items-center justify-between gap-1 mb-1">
           <span class="px-2 py-0.5 rounded text-[10px] font-mono font-bold ${isPhantom ? 'bg-rose-600 text-white' : 'bg-sky-500/20 text-sky-300'}">
             ${esc(n.format)}
@@ -5169,13 +6138,14 @@ function renderSemanticGraph4Columns(data) {
   const selectedNode = nodeMap[BACKEND_STATE.selectedNodeId] || nodes[0];
   const graphMovPills = ctx && ctx.isMultiMovement
     ? ctx.movements.map(mv => {
-        const active = mv.id === ctx.movementId;
-        return `<button type="button" onclick="seleccionarMovimientoTrabajo('${esc(mv.id)}', { fromUser: true })" class="px-2.5 py-1 rounded-lg text-xs font-mono font-bold cursor-pointer ${active ? 'bg-blue-600 text-white' : 'bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700'}">${esc(mv.shortLabel)}</button>`;
-      }).join('')
+      const active = mv.id === ctx.movementId;
+      return `<button type="button" onclick="seleccionarMovimientoTrabajo('${esc(mv.id)}', { fromUser: true })" class="px-2.5 py-1 rounded-lg text-xs font-mono font-bold cursor-pointer ${active ? 'bg-blue-600 text-white' : 'bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700'}">${esc(mv.shortLabel)}</button>`;
+    }).join('')
     : '';
+  const initialPercent = Math.round((gv.scale || 1) * 100);
 
   container.innerHTML = `
-    <div class="space-y-6">
+    <div id="semantic-graph-stage" class="semantic-graph-stage space-y-4 ${gv.isExpanded ? 'is-expanded' : ''}">
       <div class="flex flex-wrap items-center justify-between gap-4 p-4 rounded-2xl bg-slate-900 text-white border border-slate-700">
         <div>
           <span class="text-xs font-mono uppercase text-sky-400 font-bold">
@@ -5196,36 +6166,321 @@ function renderSemanticGraph4Columns(data) {
         </div>
       </div>
 
-      <div class="grid grid-cols-1 xl:grid-cols-4 gap-6">
-        <div class="xl:col-span-3 overflow-x-auto rounded-3xl bg-slate-950 border border-slate-800 shadow-2xl p-4">
-          <div class="relative" style="width: ${svgWidth}px; height: ${svgHeight}px;">
-            <div style="left: 80px; top: 12px; width: 260px;" class="absolute text-center py-1.5 rounded-xl bg-sky-950/80 border border-sky-700/50 text-sky-300 font-mono text-xs font-bold">
-              COL 1 (x=80) · VUCEM / COVE / eDoc
+      <div class="grid grid-cols-1 ${gv.inspectorCollapsed ? '' : 'xl:grid-cols-4'} gap-6 semantic-graph-layout">
+        <div class="${gv.inspectorCollapsed ? 'col-span-1' : 'xl:col-span-3'} flex flex-col rounded-3xl bg-slate-950 border border-slate-800 shadow-2xl overflow-hidden semantic-graph-card">
+          <div class="semantic-graph-toolbar">
+            <div class="flex flex-wrap items-center gap-2">
+              <button type="button" onclick="zoomSemanticGraph(-0.15)" class="semantic-graph-tool-btn" title="Alejar / Minimizar">
+                <i class="fa-solid fa-minus"></i>
+              </button>
+              <input id="semantic-graph-zoom-slider"
+                     type="range"
+                     min="15"
+                     max="220"
+                     step="5"
+                     value="${initialPercent}"
+                     class="semantic-graph-zoom-slider"
+                     aria-label="Zoom del grafo"
+                     oninput="onSemanticGraphZoomSlider(this.value)">
+              <span id="semantic-graph-zoom-label" class="text-xs font-mono font-bold text-sky-300 min-w-[46px] text-center">${initialPercent}%</span>
+              <button type="button" onclick="zoomSemanticGraph(0.15)" class="semantic-graph-tool-btn" title="Acercar / Aumentar">
+                <i class="fa-solid fa-plus"></i>
+              </button>
+              <button type="button" onclick="fitSemanticGraphToView()" class="semantic-graph-tool-btn" title="Ajustar todo el grafo en pantalla">
+                <i class="fa-solid fa-compress"></i> Ajustar todo
+              </button>
+              <button type="button" onclick="resetSemanticGraphZoom()" class="semantic-graph-tool-btn" title="Tamaño real 100%">
+                100%
+              </button>
             </div>
-            <div style="left: 440px; top: 12px; width: 260px;" class="absolute text-center py-1.5 rounded-xl bg-indigo-950/80 border border-indigo-700/50 text-indigo-300 font-mono text-xs font-bold">
-              COL 2 (x=440) · Pedimento & SAAI M3
+            <div class="flex flex-wrap items-center gap-2">
+              <button type="button" id="semantic-graph-inspector-toggle-btn" onclick="toggleSemanticGraphInspector()" class="semantic-graph-tool-btn ${gv.inspectorCollapsed ? 'is-active' : ''}" title="Mostrar u ocultar panel inspector">
+                <i class="fa-solid fa-sidebar-flip"></i> ${gv.inspectorCollapsed ? 'Ver inspector' : 'Ocultar panel'}
+              </button>
+              <button type="button" id="semantic-graph-fullscreen-btn" onclick="toggleSemanticGraphFullscreen()" class="semantic-graph-tool-btn ${gv.isExpanded ? 'is-active' : ''}" title="Expandir o minimizar vista del grafo">
+                <i class="fa-solid ${gv.isExpanded ? 'fa-down-left-and-up-right-to-center' : 'fa-up-right-and-down-left-from-center'}"></i> ${gv.isExpanded ? 'Salir' : 'Expandir'}
+              </button>
             </div>
-            <div style="left: 800px; top: 12px; width: 260px;" class="absolute text-center py-1.5 rounded-xl bg-amber-950/80 border border-amber-700/50 text-amber-300 font-mono text-xs font-bold">
-              COL 3 (x=800) · Comercial & Transporte
-            </div>
-            <div style="left: 1160px; top: 12px; width: 260px;" class="absolute text-center py-1.5 rounded-xl bg-emerald-950/80 border border-emerald-700/50 text-emerald-300 font-mono text-xs font-bold">
-              COL 4 (x=1160) · Valoración Art. 59 & Finanzas
-            </div>
+          </div>
 
-            <svg width="${svgWidth}" height="${svgHeight}" class="absolute inset-0 pointer-events-none">
-              ${edgesSvg}
-            </svg>
+          <div id="semantic-graph-viewport" class="semantic-graph-viewport relative flex-1">
+            <div id="semantic-graph-world" class="semantic-graph-world relative" style="width: ${svgWidth}px; height: ${svgHeight}px;">
+              <div style="left: 80px; top: 12px; width: 260px;" class="absolute text-center py-1.5 rounded-xl bg-sky-950/80 border border-sky-700/50 text-sky-300 font-mono text-xs font-bold">
+                COL 1 (x=80) · VUCEM / COVE / eDoc
+              </div>
+              <div style="left: 440px; top: 12px; width: 260px;" class="absolute text-center py-1.5 rounded-xl bg-indigo-950/80 border border-indigo-700/50 text-indigo-300 font-mono text-xs font-bold">
+                COL 2 (x=440) · Pedimento & SAAI M3
+              </div>
+              <div style="left: 800px; top: 12px; width: 260px;" class="absolute text-center py-1.5 rounded-xl bg-amber-950/80 border border-amber-700/50 text-amber-300 font-mono text-xs font-bold">
+                COL 3 (x=800) · Comercial & Transporte
+              </div>
+              <div style="left: 1160px; top: 12px; width: 260px;" class="absolute text-center py-1.5 rounded-xl bg-emerald-950/80 border border-emerald-700/50 text-emerald-300 font-mono text-xs font-bold">
+                COL 4 (x=1160) · Valoración Art. 59 & Finanzas
+              </div>
 
-            ${nodesHtml}
+              <svg width="${svgWidth}" height="${svgHeight}" class="absolute inset-0 pointer-events-none">
+                ${edgesSvg}
+              </svg>
+
+              ${nodesHtml}
+            </div>
+            <div class="pointer-events-none absolute bottom-3 left-3 px-2.5 py-1 rounded-lg bg-slate-900/85 border border-slate-700/80 text-[11px] font-mono text-slate-300">
+              Arrastra para mover · Rueda/Pinch para zoom · Doble clic para ajustar
+            </div>
           </div>
         </div>
 
-        <div class="p-5 rounded-3xl bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 shadow-xl flex flex-col justify-between">
+        <div id="semantic-graph-inspector-panel" class="${gv.inspectorCollapsed ? 'hidden' : ''} p-5 rounded-3xl bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 shadow-xl flex flex-col justify-between overflow-y-auto semantic-graph-inspector">
           ${selectedNode ? renderNodeInspector(selectedNode) : '<p class="text-xs text-gray-400">Selecciona un nodo del grafo para inspeccionar su linaje SHA-256 y auditoría Anexo 22.</p>'}
         </div>
       </div>
     </div>
   `;
+
+  _bindSemanticGraphInteractions();
+  if (gv.needsInitialFit) {
+    fitSemanticGraphToView({ silent: true });
+  } else {
+    _applySemanticGraphTransform();
+  }
+}
+
+function _applySemanticGraphTransform() {
+  const gv = BACKEND_STATE.graphView;
+  if (!gv) return;
+  const world = document.getElementById('semantic-graph-world');
+  if (world && world.style) {
+    const px = Number(gv.panX || 0).toFixed(1);
+    const py = Number(gv.panY || 0).toFixed(1);
+    const sc = Number(gv.scale || 1).toFixed(4);
+    world.style.transform = `translate3d(${px}px, ${py}px, 0) scale(${sc})`;
+  }
+  const pct = Math.round((gv.scale || 1) * 100);
+  const label = document.getElementById('semantic-graph-zoom-label');
+  if (label) label.textContent = `${pct}%`;
+  const slider = document.getElementById('semantic-graph-zoom-slider');
+  if (slider) slider.value = String(pct);
+}
+
+function fitSemanticGraphToView(options = {}) {
+  const gv = BACKEND_STATE.graphView;
+  const vp = document.getElementById('semantic-graph-viewport');
+  if (!gv || !vp) return;
+
+  const vpW = Number(vp.clientWidth || 0);
+  const vpH = Number(vp.clientHeight || 0);
+  const isVisible = vpW >= 60 && vpH >= 60;
+
+  if (!isVisible && options.onlyIfPending) return;
+  if (isVisible && options.onlyIfPending && !gv.needsInitialFit) return;
+
+  const effW = isVisible ? vpW : 920;
+  const effH = isVisible ? vpH : 560;
+  gv.needsInitialFit = !isVisible;
+
+  const pad = 28;
+  const contentW = Number(gv.contentWidth || 1480);
+  const contentH = Number(gv.contentHeight || 540);
+  const rawScale = Math.min((effW - pad) / contentW, (effH - pad) / contentH);
+  const scale = Math.max(gv.minScale || 0.15, Math.min(1.0, rawScale));
+
+  gv.scale = scale;
+  gv.panX = Math.round((effW - contentW * scale) / 2);
+  gv.panY = Math.round((effH - contentH * scale) / 2);
+  if (!options.keepInteracted) {
+    gv.userInteracted = false;
+  }
+  _applySemanticGraphTransform();
+}
+
+function setSemanticGraphZoom(targetScale, anchorX, anchorY) {
+  const gv = BACKEND_STATE.graphView;
+  if (!gv) return;
+  const vp = document.getElementById('semantic-graph-viewport');
+  const vpW = Number(vp?.clientWidth || 0) >= 60 ? Number(vp.clientWidth) : 920;
+  const vpH = Number(vp?.clientHeight || 0) >= 60 ? Number(vp.clientHeight) : 560;
+
+  const oldScale = Number(gv.scale || 1);
+  const newScale = Math.max(gv.minScale || 0.15, Math.min(gv.maxScale || 2.2, Number(targetScale || 1)));
+  const ax = typeof anchorX === 'number' && !Number.isNaN(anchorX) ? anchorX : vpW / 2;
+  const ay = typeof anchorY === 'number' && !Number.isNaN(anchorY) ? anchorY : vpH / 2;
+
+  const worldX = (ax - (gv.panX || 0)) / oldScale;
+  const worldY = (ay - (gv.panY || 0)) / oldScale;
+
+  gv.scale = newScale;
+  gv.panX = Math.round(ax - worldX * newScale);
+  gv.panY = Math.round(ay - worldY * newScale);
+  gv.userInteracted = true;
+  gv.needsInitialFit = false;
+  _applySemanticGraphTransform();
+}
+
+function zoomSemanticGraph(delta) {
+  const gv = BACKEND_STATE.graphView;
+  if (!gv) return;
+  setSemanticGraphZoom((gv.scale || 1) + Number(delta || 0));
+}
+
+function onSemanticGraphZoomSlider(percentVal) {
+  const num = Number(percentVal);
+  setSemanticGraphZoom((Number.isFinite(num) ? num : 100) / 100);
+}
+
+function resetSemanticGraphZoom() {
+  const gv = BACKEND_STATE.graphView;
+  if (!gv) return;
+  gv.scale = 1;
+  gv.panX = 16;
+  gv.panY = 16;
+  gv.userInteracted = true;
+  gv.needsInitialFit = false;
+  _applySemanticGraphTransform();
+}
+
+function toggleSemanticGraphFullscreen(forceState) {
+  const gv = BACKEND_STATE.graphView;
+  if (!gv) return;
+  gv.isExpanded = typeof forceState === 'boolean' ? forceState : !gv.isExpanded;
+
+  const stage = document.getElementById('semantic-graph-stage');
+  if (stage && stage.classList) {
+    stage.classList.toggle('is-expanded', gv.isExpanded);
+  }
+  if (document && document.body && document.body.classList) {
+    document.body.classList.toggle('overflow-hidden', gv.isExpanded);
+  }
+
+  const btn = document.getElementById('semantic-graph-fullscreen-btn');
+  if (btn) {
+    btn.classList?.toggle?.('is-active', gv.isExpanded);
+    btn.innerHTML = gv.isExpanded
+      ? '<i class="fa-solid fa-down-left-and-up-right-to-center"></i> Salir'
+      : '<i class="fa-solid fa-up-right-and-down-left-from-center"></i> Expandir';
+  }
+
+  if (typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(() => fitSemanticGraphToView());
+  } else {
+    fitSemanticGraphToView();
+  }
+}
+
+function toggleSemanticGraphInspector() {
+  const gv = BACKEND_STATE.graphView;
+  if (!gv) return;
+  gv.inspectorCollapsed = !gv.inspectorCollapsed;
+  const shouldRefit = !gv.userInteracted;
+  if (BACKEND_STATE.currentGraph) {
+    renderSemanticGraph4Columns(BACKEND_STATE.currentGraph);
+    if (shouldRefit) {
+      fitSemanticGraphToView();
+    }
+  }
+}
+
+function _bindSemanticGraphInteractions() {
+  const vp = document.getElementById('semantic-graph-viewport');
+  const gv = BACKEND_STATE.graphView;
+  if (!vp || !gv) return;
+
+  if (!vp.dataset?.bound && typeof vp.addEventListener === 'function') {
+    if (vp.dataset) vp.dataset.bound = '1';
+    let drag = null;
+
+    vp.addEventListener('pointerdown', e => {
+      if (typeof e.button === 'number' && e.button !== 0) return;
+      drag = {
+        startX: Number(e.clientX || 0),
+        startY: Number(e.clientY || 0),
+        startPanX: Number(gv.panX || 0),
+        startPanY: Number(gv.panY || 0),
+        pointerId: e.pointerId,
+        moved: false
+      };
+    });
+
+    vp.addEventListener('pointermove', e => {
+      if (!drag) return;
+      const dx = Number(e.clientX || 0) - drag.startX;
+      const dy = Number(e.clientY || 0) - drag.startY;
+      if (!drag.moved && Math.hypot(dx, dy) > 5) {
+        drag.moved = true;
+        vp.classList?.add?.('is-panning');
+        if (typeof vp.setPointerCapture === 'function' && drag.pointerId !== undefined) {
+          try { vp.setPointerCapture(drag.pointerId); } catch (_) { }
+        }
+      }
+      if (drag.moved) {
+        gv.panX = drag.startPanX + dx;
+        gv.panY = drag.startPanY + dy;
+        gv.userInteracted = true;
+        gv.needsInitialFit = false;
+        _applySemanticGraphTransform();
+      }
+    });
+
+    const endDrag = () => {
+      if (!drag) return;
+      if (drag.moved) {
+        gv._suppressClickUntil = Date.now() + 140;
+      }
+      vp.classList?.remove?.('is-panning');
+      if (typeof vp.releasePointerCapture === 'function' && drag.pointerId !== undefined) {
+        try { vp.releasePointerCapture(drag.pointerId); } catch (_) { }
+      }
+      drag = null;
+    };
+
+    vp.addEventListener('pointerup', endDrag);
+    vp.addEventListener('pointercancel', endDrag);
+
+    vp.addEventListener('wheel', e => {
+      e.preventDefault?.();
+      const rect = typeof vp.getBoundingClientRect === 'function' ? vp.getBoundingClientRect() : null;
+      const localX = rect ? Number(e.clientX || 0) - rect.left : undefined;
+      const localY = rect ? Number(e.clientY || 0) - rect.top : undefined;
+      const deltaY = Number(e.deltaY || 0);
+      const factor = e.ctrlKey
+        ? Math.exp(-deltaY * 0.01)
+        : (deltaY < 0 ? 1.12 : 0.89);
+      setSemanticGraphZoom((gv.scale || 1) * factor, localX, localY);
+    }, { passive: false });
+
+    vp.addEventListener('dblclick', e => {
+      if (e.target?.closest?.('.graph-node-card')) return;
+      const rect = typeof vp.getBoundingClientRect === 'function' ? vp.getBoundingClientRect() : null;
+      const localX = rect ? Number(e.clientX || 0) - rect.left : undefined;
+      const localY = rect ? Number(e.clientY || 0) - rect.top : undefined;
+      if (Math.abs((gv.scale || 1) - 1) < 0.08) {
+        fitSemanticGraphToView();
+      } else {
+        setSemanticGraphZoom(1, localX, localY);
+      }
+    });
+  }
+
+  if (typeof window !== 'undefined' && !window._semanticGraphGlobalBound) {
+    window._semanticGraphGlobalBound = true;
+    if (typeof window.addEventListener === 'function') {
+      window.addEventListener('resize', () => {
+        const sec = document.getElementById('sec-lineage');
+        const gvs = BACKEND_STATE.graphView;
+        if (!sec || !gvs || gvs.userInteracted) return;
+        const visible = sec.classList?.contains?.('active') || sec.style?.display === 'block';
+        if (visible) {
+          fitSemanticGraphToView();
+        }
+      });
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('keydown', e => {
+        if (e.key === 'Escape' && BACKEND_STATE.graphView?.isExpanded) {
+          toggleSemanticGraphFullscreen(false);
+        }
+      });
+    }
+  }
 }
 
 function renderNodeInspector(node) {
@@ -5289,10 +6544,50 @@ function renderNodeInspector(node) {
 }
 
 function selectGraphNode(nodeId) {
+  const gv = BACKEND_STATE.graphView;
+  if (gv && gv._suppressClickUntil && Date.now() < gv._suppressClickUntil) {
+    return;
+  }
   BACKEND_STATE.selectedNodeId = nodeId;
+  const inspector = document.getElementById('semantic-graph-inspector-panel');
+  const world = document.getElementById('semantic-graph-world');
+  if (inspector && world && BACKEND_STATE.currentGraph) {
+    const cards = world.querySelectorAll?.('.graph-node-card') || [];
+    cards.forEach(card => {
+      const cardId = card.getAttribute?.('data-graph-node-id') || card.dataset?.graphNodeId;
+      const isActive = cardId === nodeId;
+      if (card.classList) {
+        card.classList.toggle('ring-4', isActive);
+        card.classList.toggle('ring-sky-400', isActive);
+        card.classList.toggle('scale-[1.03]', isActive);
+      }
+    });
+    const ctx = obtenerContextoMovimientoActivo();
+    const nodes = (ctx && ctx.graphNodes && ctx.graphNodes.length > 0)
+      ? ctx.graphNodes
+      : (BACKEND_STATE.currentGraph.nodes || []);
+    const selectedNode = nodes.find(n => n.id === nodeId) || nodes[0];
+    inspector.innerHTML = selectedNode
+      ? renderNodeInspector(selectedNode)
+      : '<p class="text-xs text-gray-400">Selecciona un nodo del grafo para inspeccionar su linaje SHA-256 y auditoría Anexo 22.</p>';
+    return;
+  }
   if (BACKEND_STATE.currentGraph) {
     renderSemanticGraph4Columns(BACKEND_STATE.currentGraph);
   }
+}
+
+if (typeof window !== 'undefined') {
+  window.fitSemanticGraphToView = fitSemanticGraphToView;
+  window.zoomSemanticGraph = zoomSemanticGraph;
+  window.setSemanticGraphZoom = setSemanticGraphZoom;
+  window.onSemanticGraphZoomSlider = onSemanticGraphZoomSlider;
+  window.resetSemanticGraphZoom = resetSemanticGraphZoom;
+  window.toggleSemanticGraphFullscreen = toggleSemanticGraphFullscreen;
+  window.toggleSemanticGraphInspector = toggleSemanticGraphInspector;
+  window.selectGraphNode = selectGraphNode;
+  window.evaluarCalidadMovimiento = evaluarCalidadMovimiento;
+  window._construirExplicacionRechazo = _construirExplicacionRechazo;
 }
 
 // ============================================================================
@@ -5496,14 +6791,14 @@ function renderHistorialExpedientesPanel(expResp) {
             </thead>
             <tbody class="divide-y divide-gray-200 dark:divide-gray-700">
               ${items.map(item => {
-                const sem = String(item.semaforo || '').toUpperCase();
-                const badgeCls = sem.includes('APROBADO')
-                  ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/50 dark:text-emerald-300'
-                  : sem.includes('OBSERV')
-                  ? 'bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-300'
-                  : 'bg-rose-100 text-rose-800 dark:bg-rose-900/50 dark:text-rose-300';
+    const sem = String(item.semaforo || '').toUpperCase();
+    const badgeCls = sem.includes('APROBADO')
+      ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/50 dark:text-emerald-300'
+      : sem.includes('OBSERV')
+        ? 'bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-300'
+        : 'bg-rose-100 text-rose-800 dark:bg-rose-900/50 dark:text-rose-300';
 
-                return `
+    return `
                   <tr class="hover:bg-gray-50 dark:hover:bg-gray-800/60">
                     <td class="py-3 px-4 font-mono font-bold text-sky-600 dark:text-sky-400">#${item.id}</td>
                     <td class="py-3 px-4 font-mono">
@@ -5531,7 +6826,7 @@ function renderHistorialExpedientesPanel(expResp) {
                     </td>
                   </tr>
                 `;
-              }).join('')}
+  }).join('')}
             </tbody>
           </table>
         </div>
@@ -5672,12 +6967,12 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   // Enviar archivos o carpetas subidas directamente al Backend FastAPI (con soporte Drag & Drop de carpetas)
-  window.handleMasterFiles = async function(fileList) {
+  window.handleMasterFiles = async function (fileList) {
     if (!fileList || fileList.length === 0) return;
     await procesarArchivosEnBackendReal(fileList);
   };
 
-  window.handleMasterDrop = async function(e) {
+  window.handleMasterDrop = async function (e) {
     e.preventDefault();
     e.stopPropagation();
     if (typeof handleDragLeave === 'function') handleDragLeave(e);
@@ -5692,7 +6987,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   // Sincronizar módulos usando el expediente real auditado
   const originalDistribute = window.distributeExtractedData;
-  window.distributeExtractedData = function() {
+  window.distributeExtractedData = function () {
     if (BACKEND_STATE.currentGraph) {
       sincronizarModulosConBackend(BACKEND_STATE.currentGraph, true);
       return;

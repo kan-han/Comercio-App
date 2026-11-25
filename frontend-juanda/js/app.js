@@ -820,6 +820,9 @@ function downloadCoveJson() {
   readFormInputs();
   const c = APP_STATE.cove;
   const mv = _getActiveMovementMetaForExport();
+  if (typeof window !== 'undefined' && typeof window.registrarCoveGeneradoEnMovimiento === 'function') {
+    window.registrarCoveGeneradoEnMovimiento(c, { movementId: mv.id, sourceLabel: 'JSON COVE generado' });
+  }
   const json = JSON.stringify(c, null, 2);
   const blob = new Blob([json], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
@@ -846,6 +849,9 @@ function downloadCoveXml() {
   readFormInputs();
   const c = APP_STATE.cove;
   const mv = _getActiveMovementMetaForExport();
+  if (typeof window !== 'undefined' && typeof window.registrarCoveGeneradoEnMovimiento === 'function') {
+    window.registrarCoveGeneradoEnMovimiento(c, { movementId: mv.id, sourceLabel: 'XML VUCEM generado' });
+  }
   const xml = generateOfficialXml(c);
   const blob = new Blob([xml], { type: 'application/xml' });
   const url = URL.createObjectURL(blob);
@@ -1363,6 +1369,9 @@ function downloadCovePdf() {
     showToast('Carga primero un expediente o captura al menos la factura y una mercancía para descargar el COVE en PDF.', 'error');
     return;
   }
+  if (typeof window !== 'undefined' && typeof window.registrarCoveGeneradoEnMovimiento === 'function') {
+    window.registrarCoveGeneradoEnMovimiento(c, { movementId: mv.id, sourceLabel: 'PDF COVE generado' });
+  }
 
   const pdfBytes = buildOfficialCovePdfBytes(c);
   const blob = new Blob([pdfBytes], { type: 'application/pdf' });
@@ -1559,6 +1568,10 @@ function renderOfficialCovePrintSheet(c) {
 
 function printOfficialCove() {
   readFormInputs();
+  if (typeof window !== 'undefined' && typeof window.registrarCoveGeneradoEnMovimiento === 'function') {
+    const mv = _getActiveMovementMetaForExport();
+    window.registrarCoveGeneradoEnMovimiento(APP_STATE.cove, { movementId: mv.id, sourceLabel: 'Vista oficial COVE' });
+  }
   renderOfficialCovePrintSheet(APP_STATE.cove);
   window.addEventListener('afterprint', _cleanupOfficialPrintSheet, { once: true });
   window.print();
@@ -3374,6 +3387,12 @@ function navigate(targetId) {
     updateLiveSummary();
   } else if (targetId === 'mve') {
     recalculateMveTotals();
+  } else if (targetId === 'lineage' && typeof window.fitSemanticGraphToView === 'function') {
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => window.fitSemanticGraphToView({ onlyIfPending: true }));
+    } else {
+      window.fitSemanticGraphToView({ onlyIfPending: true });
+    }
   } else if (targetId === 'resumen' && typeof window.renderWorkflowSummaryScreen === 'function') {
     window.renderWorkflowSummaryScreen();
   }

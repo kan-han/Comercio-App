@@ -356,6 +356,16 @@ function _collectSummarySnapshot() {
   const badDocsCount = movStats.badDocsCount ?? badDocsList.length;
   const badDocsPct = movStats.badDocsPct ?? (totalFilesEvaluated > 0 ? Math.round((badDocsCount / totalFilesEvaluated) * 1000) / 10 : 0);
   const totalMovements = movStats.totalMovements ?? (movementsList.length || (estructura.length > 0 ? 1 : 0));
+  const movementQualityById = {};
+  movementsList.forEach(mov => {
+    const q = (typeof window.evaluarCalidadMovimiento === 'function')
+      ? window.evaluarCalidadMovimiento(mov, movAnalysis, graph)
+      : (mov.quality || null);
+    if (q) movementQualityById[mov.id] = q;
+  });
+  const avgMovementScore = movementsList.length > 0
+    ? Math.round(movementsList.reduce((acc, m) => acc + (movementQualityById[m.id]?.score ?? 0), 0) / movementsList.length)
+    : 0;
 
   const folderCounts = {};
   estructura.forEach(d => {
@@ -390,6 +400,8 @@ function _collectSummarySnapshot() {
     totalMovements,
     isMultiMovement: Boolean(movStats.isMultiMovement || totalMovements > 1),
     movements: movementsList,
+    movementQualityById,
+    avgMovementScore,
     validDocsCount,
     badDocsCount,
     badDocsPct,
@@ -436,40 +448,107 @@ function renderWorkflowSummaryScreen() {
     ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-200">${_wfEsc(ctxMov.shortLabel)}</span>`
     : '';
 
+  const _qualityColorClasses = color => {
+    if (color === 'emerald') return { badge: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300 border-emerald-300 dark:border-emerald-700', bar: 'bg-emerald-500', text: 'text-emerald-700 dark:text-emerald-300' };
+    if (color === 'sky') return { badge: 'bg-sky-100 text-sky-800 dark:bg-sky-950/70 dark:text-sky-300 border-sky-300 dark:border-sky-700', bar: 'bg-sky-500', text: 'text-sky-700 dark:text-sky-300' };
+    if (color === 'amber') return { badge: 'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300 border-amber-300 dark:border-amber-700', bar: 'bg-amber-500', text: 'text-amber-700 dark:text-amber-300' };
+    return { badge: 'bg-rose-100 text-rose-800 dark:bg-rose-950/70 dark:text-rose-300 border-rose-300 dark:border-rose-700', bar: 'bg-rose-500', text: 'text-rose-700 dark:text-rose-300' };
+  };
+
   const movChipsHtml = snap.movements.length > 0
     ? snap.movements.map(mov => {
         const isMovAct = ctxMov?.movementId === mov.id;
         const mProg = movProgressMap[mov.id] || {};
+        const q = snap.movementQualityById?.[mov.id] || mov.quality || null;
+        const qStyle = q ? _qualityColorClasses(q.tierColor) : null;
         const progPills = [
           mProg.cove ? `<span class="px-2 py-0.5 rounded-md bg-indigo-100 dark:bg-indigo-950/60 text-indigo-800 dark:text-indigo-200 font-semibold text-[10px]">COVE: ${_wfEsc(mProg.cove)}</span>` : '',
           mProg.comparator ? `<span class="px-2 py-0.5 rounded-md bg-teal-100 dark:bg-teal-950/60 text-teal-800 dark:text-teal-200 font-semibold text-[10px]">SAT: ${_wfEsc(mProg.comparator)}</span>` : '',
           mProg.mve ? `<span class="px-2 py-0.5 rounded-md bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-200 font-semibold text-[10px]">MVE: ${_wfEsc(mProg.mve)}</span>` : ''
         ].filter(Boolean).join('');
-        return `
-        <div class="p-3.5 rounded-2xl bg-slate-50 dark:bg-gray-900/60 ${isMovAct ? 'border-2 border-blue-500 ring-2 ring-blue-500/15' : 'border border-slate-200 dark:border-gray-700'} flex flex-col justify-between gap-2.5 min-w-0">
-          <div class="min-w-0 flex-1">
-            <div class="flex items-center gap-2 flex-wrap">
-              <span class="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-sky-300">${_wfEsc(mov.shortLabel)}</span>
-              ${isMovAct ? '<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-blue-600 text-white">Activo</span>' : ''}
-              <strong class="text-xs font-mono text-slate-900 dark:text-white break-all">${_wfEsc(mov.folderName)}</strong>
+        const qualityBlockHtml = q ? `
+            <div class="p-3.5 rounded-xl bg-white dark:bg-gray-800/90 border border-slate-200/80 dark:border-gray-700 space-y-2.5">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <span class="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-gray-400">Calidad documental del movimiento</span>
+                <div class="flex items-center gap-2">
+                  <span class="text-base font-extrabold font-mono ${qStyle.text}">${q.score}%</span>
+                  <span class="px-2 py-0.5 rounded-full text-[10px] font-bold border ${qStyle.badge}">${_wfEsc(q.tier)}</span>
+                </div>
+              </div>
+              <div class="w-full h-2.5 rounded-full bg-slate-200 dark:bg-gray-700 overflow-hidden">
+                <div class="h-full rounded-full ${qStyle.bar} transition-all duration-300" style="width: ${q.score}%"></div>
+              </div>
+              ${q.presentPillars.length > 0 ? `
+                <div class="flex flex-wrap gap-1.5">
+                  ${q.presentPillars.map(p => `<span class="px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/70 text-[10px] font-semibold">✓ ${_wfEsc(p)}</span>`).join('')}
+                </div>
+              ` : ''}
+              ${q.isComplete ? `
+                <div class="p-2.5 rounded-xl bg-emerald-50/90 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-[11px] font-semibold text-emerald-800 dark:text-emerald-200">
+                  ✓ Alcanzó el 100%: cuenta con todos los documentos base del movimiento y sin alertas críticas.
+                </div>
+              ` : `
+                <div class="p-2.5 rounded-xl bg-amber-50/90 dark:bg-amber-950/35 border border-amber-200 dark:border-amber-800/80 text-[11px] space-y-1">
+                  <div class="font-bold text-amber-900 dark:text-amber-200">¿Qué le falta para dar el 100%? (Falta ${q.missingTotalPct}%):</div>
+                  <ul class="space-y-0.5 text-amber-800 dark:text-amber-300">
+                    ${q.missingItems.map(item => `<li>• ${_wfEsc(item.label)} <strong class="font-mono">(+${item.points}%)</strong></li>`).join('')}
+                  </ul>
+                </div>
+              `}
             </div>
-            <p class="text-[11px] text-slate-500 dark:text-gray-400 mt-1 break-words">
-              Pedimento: <strong>${_wfEsc(mov.pedimento || '—')}</strong> · Clave: <strong>${_wfEsc(mov.cvePedimento || '—')}</strong> · ${mov.docIndices.length} archivo(s)
-            </p>
-            <p class="text-[11px] text-slate-600 dark:text-gray-300 mt-0.5 break-words">
-              ${mov.dateLabel ? `<span class="font-mono">Fechas: <strong>${_wfEsc(mov.dateLabel)}</strong></span>` : ''}${mov.dateLabel && mov.materialSummary ? ' · ' : ''}${mov.materialSummary ? `<span>Material: <strong>${_wfEsc(mov.materialSummary)}</strong></span>` : ''}
-            </p>
-            ${progPills ? `<div class="mt-2 flex flex-wrap gap-1.5">${progPills}</div>` : ''}
+        ` : '';
+        return `
+        <div class="p-4 sm:p-5 rounded-2xl bg-slate-50 dark:bg-gray-900/60 ${isMovAct ? 'border-2 border-blue-500 ring-2 ring-blue-500/15' : 'border border-slate-200 dark:border-gray-700'} flex flex-col justify-between gap-3.5 min-w-0">
+          <div class="min-w-0 flex-1 space-y-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center gap-1.5 flex-wrap">
+                <span class="px-2.5 py-0.5 rounded-full text-[11px] font-mono font-bold bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-sky-300">${_wfEsc(mov.shortLabel)}</span>
+                ${isMovAct ? '<span class="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-blue-600 text-white">Activo</span>' : ''}
+              </div>
+              <span class="text-xs font-mono font-bold text-slate-600 dark:text-gray-300">${mov.docIndices.length} archivo(s)</span>
+            </div>
+
+            ${qualityBlockHtml}
+
+            <div class="px-3 py-2 rounded-xl bg-white dark:bg-gray-800/80 border border-slate-200/80 dark:border-gray-700">
+              <span class="block text-[10px] font-bold uppercase tracking-wider text-slate-400">Carpeta .ZIP Nivel 1</span>
+              <strong class="block text-xs font-mono text-slate-900 dark:text-white break-words mt-0.5">${_wfEsc(mov.folderName)}</strong>
+            </div>
+
+            <div class="grid grid-cols-2 gap-2 text-xs">
+              <div class="p-2.5 rounded-xl bg-white dark:bg-gray-800/70 border border-slate-200/70 dark:border-gray-700/70 min-w-0">
+                <span class="block text-[10px] uppercase font-bold text-slate-400">Pedimento / Clave</span>
+                <strong class="block font-mono text-slate-900 dark:text-white break-words mt-0.5">${_wfEsc(mov.pedimento || '—')} · ${_wfEsc(mov.cvePedimento || '—')}</strong>
+              </div>
+              <div class="p-2.5 rounded-xl bg-white dark:bg-gray-800/70 border border-slate-200/70 dark:border-gray-700/70 min-w-0">
+                <span class="block text-[10px] uppercase font-bold text-slate-400">RFC</span>
+                <strong class="block font-mono text-slate-900 dark:text-white break-words mt-0.5">${_wfEsc(mov.rfc || '—')}</strong>
+              </div>
+              ${mov.dateLabel ? `
+                <div class="p-2.5 rounded-xl bg-sky-50/70 dark:bg-sky-950/30 border border-sky-200/70 dark:border-sky-800/60 min-w-0">
+                  <span class="block text-[10px] uppercase font-bold text-sky-700 dark:text-sky-300">Fechas</span>
+                  <strong class="block font-mono text-slate-900 dark:text-white break-words mt-0.5">${_wfEsc(mov.dateLabel)}</strong>
+                </div>
+              ` : ''}
+              ${mov.materialSummary ? `
+                <div class="p-2.5 rounded-xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200/70 dark:border-amber-800/60 min-w-0">
+                  <span class="block text-[10px] uppercase font-bold text-amber-700 dark:text-amber-300">Material</span>
+                  <strong class="block text-slate-900 dark:text-white break-words mt-0.5">${_wfEsc(mov.materialSummary)}</strong>
+                </div>
+              ` : ''}
+            </div>
+
+            ${progPills ? `<div class="flex flex-wrap gap-1.5 pt-1">${progPills}</div>` : ''}
           </div>
           ${snap.hasExpediente ? `
-            <div class="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-200/70 dark:border-gray-700/70">
-              <button type="button" onclick="if(typeof trabajarMovimientoEnPaso==='function') trabajarMovimientoEnPaso('${_wfEsc(mov.id)}', 'cove')" class="px-2.5 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-bold whitespace-nowrap cursor-pointer">
+            <div class="flex flex-wrap items-center gap-2 pt-3 border-t border-slate-200/70 dark:border-gray-700/70">
+              <button type="button" onclick="if(typeof trabajarMovimientoEnPaso==='function') trabajarMovimientoEnPaso('${_wfEsc(mov.id)}', 'cove')" class="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold whitespace-nowrap cursor-pointer">
                 <i class="fa-solid fa-file-invoice mr-1"></i>COVE
               </button>
-              <button type="button" onclick="if(typeof trabajarMovimientoEnPaso==='function') trabajarMovimientoEnPaso('${_wfEsc(mov.id)}', 'comparator')" class="px-2.5 py-1.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-[11px] font-bold whitespace-nowrap cursor-pointer">
+              <button type="button" onclick="if(typeof trabajarMovimientoEnPaso==='function') trabajarMovimientoEnPaso('${_wfEsc(mov.id)}', 'comparator')" class="px-3 py-1.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold whitespace-nowrap cursor-pointer">
                 <i class="fa-solid fa-shield-halved mr-1"></i>SAT
               </button>
-              <button type="button" onclick="if(typeof apiDescargarZipOrdenado==='function') apiDescargarZipOrdenado('${_wfEsc(snap.dbId)}', '${_wfEsc(mov.id)}')" class="px-2.5 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-[11px] font-bold whitespace-nowrap cursor-pointer">
+              <button type="button" onclick="if(typeof apiDescargarZipOrdenado==='function') apiDescargarZipOrdenado('${_wfEsc(snap.dbId)}', '${_wfEsc(mov.id)}')" class="px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold whitespace-nowrap cursor-pointer">
                 <i class="fa-solid fa-file-zipper mr-1"></i>.ZIP ${_wfEsc(mov.shortLabel)}
               </button>
             </div>
@@ -491,17 +570,23 @@ function renderWorkflowSummaryScreen() {
             ${snap.badDocsPct}% del lote
           </span>
         </div>
-        <div class="space-y-2 max-h-64 overflow-y-auto">
-          ${snap.badDocs.map(b => `
-            <div class="p-3 rounded-xl bg-white/95 dark:bg-gray-900/80 border border-rose-300 dark:border-rose-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 min-w-0">
-              <div class="min-w-0 flex-1">
+        <div class="space-y-2.5 max-h-80 overflow-y-auto">
+          ${snap.badDocs.map(b => {
+            const explainText = b.rejectionSummary || (b.reasons || []).map(r => r.text || r).join(' · ');
+            const actionText = b.rejectionAction || '';
+            return `
+            <div class="p-3.5 rounded-xl bg-white/95 dark:bg-gray-900/85 border border-rose-300 dark:border-rose-800 flex flex-col sm:flex-row sm:items-start justify-between gap-3 min-w-0">
+              <div class="min-w-0 flex-1 space-y-1.5">
                 <div class="flex flex-wrap items-center gap-2">
                   <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-600 text-white">${_wfEsc(b.badgeLabel || 'NO PERTENECE')}</span>
                   <strong class="text-xs font-mono text-rose-900 dark:text-rose-100 break-all">${_wfEsc(b.archivo_original)}</strong>
                   ${b.detectedDate ? `<span class="px-1.5 py-0.5 rounded bg-rose-100 dark:bg-rose-900/50 text-rose-800 dark:text-rose-200 font-mono text-[10px]">${_wfEsc(b.detectedDate)}</span>` : ''}
                   ${b.materialPreview ? `<span class="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-200 text-[10px]">${_wfEsc(b.materialPreview)}</span>` : ''}
                 </div>
-                <p class="text-[11px] text-rose-700 dark:text-rose-300 mt-1 break-words">${_wfEsc((b.reasons || []).map(r => r.text || r).join(' · '))}</p>
+                <div class="p-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800/80 text-xs text-rose-900 dark:text-rose-100 leading-relaxed break-words">
+                  <strong class="text-rose-700 dark:text-rose-300">¿Por qué no es aceptado?:</strong> ${_wfEsc(explainText)}
+                </div>
+                ${actionText ? `<p class="text-[11px] text-slate-600 dark:text-gray-300 break-words"><strong>Qué hacer:</strong> ${_wfEsc(actionText)}</p>` : ''}
               </div>
               <div class="flex items-center gap-2 shrink-0">
                 ${Number.isInteger(b.docIndex) && b.docIndex >= 0 ? `
@@ -513,7 +598,8 @@ function renderWorkflowSummaryScreen() {
                 `}
               </div>
             </div>
-          `).join('')}
+          `;
+          }).join('')}
         </div>
       </div>
     `
@@ -552,13 +638,13 @@ function renderWorkflowSummaryScreen() {
 
   const actionsHtml = wf.userActions.length > 0
     ? wf.userActions.map(act => `
-        <div class="flex items-start gap-3 p-3 rounded-xl bg-slate-50 dark:bg-gray-900/60 border border-slate-200/70 dark:border-gray-700/70 min-w-0">
-          <span class="font-mono text-[11px] text-slate-400 shrink-0 mt-0.5">${_wfEsc(act.time)}</span>
-          <span class="px-2 py-0.5 rounded-md bg-blue-100 dark:bg-blue-950 text-blue-800 dark:text-sky-300 text-[10px] font-bold shrink-0">${_wfEsc(act.stepLabel)}</span>
-          <div class="min-w-0 flex-1">
-            <p class="text-xs font-bold text-slate-800 dark:text-white break-words">${_wfEsc(act.title)}</p>
-            ${act.detail ? `<p class="text-[11px] text-slate-500 dark:text-gray-400 break-all mt-0.5">${_wfEsc(act.detail)}</p>` : ''}
+        <div class="p-3.5 rounded-2xl bg-slate-50 dark:bg-gray-900/60 border border-slate-200/70 dark:border-gray-700/70 space-y-1.5 min-w-0">
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="px-2 py-0.5 rounded-md bg-blue-100 dark:bg-blue-950 text-blue-800 dark:text-sky-300 text-[10px] font-bold shrink-0">${_wfEsc(act.stepLabel)}</span>
+            <span class="font-mono text-[11px] text-slate-500 dark:text-gray-400 shrink-0">${_wfEsc(act.time)}</span>
           </div>
+          <p class="text-xs sm:text-[13px] font-bold text-slate-900 dark:text-white break-words leading-snug">${_wfEsc(act.title)}</p>
+          ${act.detail ? `<p class="text-xs text-slate-600 dark:text-gray-300 break-words leading-relaxed">${_wfEsc(act.detail)}</p>` : ''}
         </div>
       `).join('')
     : '<p class="text-xs text-slate-500 dark:text-gray-400">No hay acciones registradas todavía en esta sesión.</p>';
@@ -602,11 +688,18 @@ function renderWorkflowSummaryScreen() {
             Separación automática de movimientos aduanales, conteo de archivos válidos y anomalías marcadas en rojo.
           </p>
         </div>
-        ${snap.isMultiMovement ? `
-          <span class="px-3 py-1 rounded-full text-xs font-bold bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300">
-            Múltiples movimientos detectados (${snap.totalMovements})
-          </span>
-        ` : ''}
+        <div class="flex flex-wrap items-center gap-2">
+          ${snap.movements.length > 0 ? `
+            <span class="px-3 py-1 rounded-full text-xs font-bold ${snap.avgMovementScore >= 90 ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300' : snap.avgMovementScore >= 70 ? 'bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300' : 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'}">
+              Calidad promedio: ${snap.avgMovementScore}%
+            </span>
+          ` : ''}
+          ${snap.isMultiMovement ? `
+            <span class="px-3 py-1 rounded-full text-xs font-bold bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300">
+              Múltiples movimientos detectados (${snap.totalMovements})
+            </span>
+          ` : ''}
+        </div>
       </div>
 
       <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3 text-xs">
@@ -644,38 +737,40 @@ function renderWorkflowSummaryScreen() {
           </span>
         </div>
 
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-          <div class="p-3.5 rounded-2xl bg-slate-50 dark:bg-gray-900/60 border border-slate-200/70 dark:border-gray-700 min-w-0">
-            <span class="text-slate-400 block uppercase text-[10px] font-bold">Pedimento / Clave</span>
-            <strong class="text-sm font-mono text-slate-900 dark:text-white break-words block mt-0.5">${_wfEsc(activePedDisplay)} · ${_wfEsc(activeClaveDisplay)}</strong>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5 text-xs">
+          <div class="p-4 rounded-2xl bg-slate-50 dark:bg-gray-900/60 border border-slate-200/70 dark:border-gray-700 min-w-0 space-y-1">
+            <span class="text-slate-500 dark:text-gray-400 block uppercase text-[10px] font-bold tracking-wider">Pedimento y Clave</span>
+            <strong class="text-sm font-mono text-slate-900 dark:text-white break-words block">${_wfEsc(activePedDisplay)} · ${_wfEsc(activeClaveDisplay)}</strong>
           </div>
-          <div class="p-3.5 rounded-2xl bg-slate-50 dark:bg-gray-900/60 border border-slate-200/70 dark:border-gray-700 min-w-0">
-            <span class="text-slate-400 block uppercase text-[10px] font-bold">RFC / Patente / Aduana</span>
-            <strong class="text-sm font-mono text-slate-900 dark:text-white break-all block mt-0.5">${_wfEsc(activeRfcDisplay)} · ${_wfEsc(activePatenteDisplay)} / ${_wfEsc(activeAduanaDisplay)}</strong>
+          <div class="p-4 rounded-2xl bg-slate-50 dark:bg-gray-900/60 border border-slate-200/70 dark:border-gray-700 min-w-0 space-y-1">
+            <span class="text-slate-500 dark:text-gray-400 block uppercase text-[10px] font-bold tracking-wider">RFC Contribuyente</span>
+            <strong class="text-sm font-mono text-slate-900 dark:text-white break-words block">${_wfEsc(activeRfcDisplay)}</strong>
+            <span class="text-[11px] font-mono text-slate-500 dark:text-gray-400 block">Patente ${_wfEsc(activePatenteDisplay)} / Aduana ${_wfEsc(activeAduanaDisplay)}</span>
           </div>
-          <div class="p-3.5 rounded-2xl bg-slate-50 dark:bg-gray-900/60 border border-slate-200/70 dark:border-gray-700 min-w-0">
-            <span class="text-slate-400 block uppercase text-[10px] font-bold">Documentos / COVEs</span>
-            <strong class="text-sm font-mono text-slate-900 dark:text-white break-words block mt-0.5">${snap.totalDocs} archivos · ${snap.totalCoves} COVE(s)</strong>
+          <div class="p-4 rounded-2xl bg-slate-50 dark:bg-gray-900/60 border border-slate-200/70 dark:border-gray-700 min-w-0 space-y-1">
+            <span class="text-slate-500 dark:text-gray-400 block uppercase text-[10px] font-bold tracking-wider">Documentos y COVEs</span>
+            <strong class="text-sm font-mono text-slate-900 dark:text-white break-words block">${snap.totalDocs} archivos · ${snap.totalCoves} COVE(s)</strong>
           </div>
-          <div class="p-3.5 rounded-2xl bg-slate-50 dark:bg-gray-900/60 border border-slate-200/70 dark:border-gray-700 min-w-0">
-            <span class="text-slate-400 block uppercase text-[10px] font-bold">Factura / Fecha Expedición</span>
-            <strong class="text-sm font-mono text-slate-900 dark:text-white break-all block mt-0.5">${_wfEsc(snap.facturaActiva)} · ${_wfEsc(snap.fechaExpedicion)}</strong>
+          <div class="p-4 rounded-2xl bg-slate-50 dark:bg-gray-900/60 border border-slate-200/70 dark:border-gray-700 min-w-0 space-y-1">
+            <span class="text-slate-500 dark:text-gray-400 block uppercase text-[10px] font-bold tracking-wider">Factura Activa</span>
+            <strong class="text-sm font-mono text-slate-900 dark:text-white break-words block">${_wfEsc(snap.facturaActiva)}</strong>
+            <span class="text-[11px] font-mono text-slate-500 dark:text-gray-400 block">Expedición: ${_wfEsc(snap.fechaExpedicion)}</span>
           </div>
-          <div class="p-3.5 rounded-2xl bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800/70 min-w-0">
-            <span class="text-blue-700 dark:text-sky-400 block uppercase text-[10px] font-bold">Valor Facturas (USD)</span>
-            <strong class="text-sm font-mono text-slate-900 dark:text-white break-words block mt-0.5">${fmtUsd(snap.valFactUsd)}</strong>
+          <div class="p-4 rounded-2xl bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800/70 min-w-0 space-y-1">
+            <span class="text-blue-700 dark:text-sky-400 block uppercase text-[10px] font-bold tracking-wider">Valor Facturas (USD)</span>
+            <strong class="text-base font-mono text-slate-900 dark:text-white break-words block">${fmtUsd(snap.valFactUsd)}</strong>
           </div>
-          <div class="p-3.5 rounded-2xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800/70 min-w-0">
-            <span class="text-indigo-700 dark:text-indigo-300 block uppercase text-[10px] font-bold">Valor en Aduana (MXN)</span>
-            <strong class="text-sm font-mono text-slate-900 dark:text-white break-words block mt-0.5">${fmtMxn(snap.valAduanaMxn)}</strong>
+          <div class="p-4 rounded-2xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800/70 min-w-0 space-y-1">
+            <span class="text-indigo-700 dark:text-indigo-300 block uppercase text-[10px] font-bold tracking-wider">Valor en Aduana (MXN)</span>
+            <strong class="text-base font-mono text-slate-900 dark:text-white break-words block">${fmtMxn(snap.valAduanaMxn)}</strong>
           </div>
         </div>
 
-        <div class="p-4 rounded-2xl bg-slate-50 dark:bg-gray-900/60 border border-slate-200/70 dark:border-gray-700 flex flex-wrap items-center justify-between gap-3 text-xs">
-          <span class="text-slate-600 dark:text-gray-300">
+        <div class="p-4 rounded-2xl bg-slate-50 dark:bg-gray-900/60 border border-slate-200/70 dark:border-gray-700 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+          <span class="text-slate-700 dark:text-gray-200">
             Diagnóstico normativo: <strong>${snap.scoreVal !== null ? `Score ${snap.scoreVal}/100` : 'Sin auditar'}</strong> · ${snap.alertsCount} alerta(s) · ${snap.phantomCount} faltante(s)
           </span>
-          <span class="font-mono text-[11px] text-slate-500 break-all">${_wfEsc(snap.batchName)}</span>
+          <span class="font-mono text-xs text-slate-600 dark:text-gray-300 break-words">${_wfEsc(snap.batchName)}</span>
         </div>
       </div>
 
@@ -750,8 +845,14 @@ function copyWorkflowSummaryText() {
     lines.push('', 'MOVIMIENTOS SEPARADOS:');
     snap.movements.forEach(m => {
       const mProg = movProgMap[m.id] || {};
+      const q = snap.movementQualityById?.[m.id] || m.quality || null;
+      const qTxt = q
+        ? (q.isComplete
+          ? `Calidad: 100% (${q.tier})`
+          : `Calidad: ${q.score}% (${q.tier}) · Falta ${q.missingTotalPct}% para 100%: ${q.missingItems.map(it => `${it.label} (+${it.points}%)`).join(', ')}`)
+        : '';
       const progTxt = [mProg.cove ? `COVE: ${mProg.cove}` : '', mProg.comparator ? `SAT: ${mProg.comparator}` : '', mProg.mve ? `MVE: ${mProg.mve}` : ''].filter(Boolean).join(' · ');
-      const extraMov = [m.dateLabel ? `Fechas ${m.dateLabel}` : '', m.materialSummary ? `Material: ${m.materialSummary}` : '', progTxt].filter(Boolean).join(' · ');
+      const extraMov = [m.dateLabel ? `Fechas ${m.dateLabel}` : '', m.materialSummary ? `Material: ${m.materialSummary}` : '', progTxt, qTxt].filter(Boolean).join(' · ');
       lines.push(`- ${m.shortLabel} (${m.folderName}): Pedimento ${m.pedimento || '—'} · Clave ${m.cvePedimento || '—'} · ${m.docIndices.length} archivo(s)${extraMov ? ' · ' + extraMov : ''}`);
     });
   }
@@ -759,7 +860,8 @@ function copyWorkflowSummaryText() {
     lines.push('', 'DOCUMENTOS MARCADOS EN ROJO (MAL O NO PERTENECEN):');
     snap.badDocs.forEach(b => {
       const ctx = [b.detectedDate ? `Fecha: ${b.detectedDate}` : '', b.materialPreview ? `Material: ${b.materialPreview}` : ''].filter(Boolean).join(' · ');
-      lines.push(`- ${b.archivo_original} [${b.badgeLabel || 'NO PERTENECE'}]${ctx ? ' (' + ctx + ')' : ''}: ${(b.reasons || []).map(r => r.text || r).join('; ')}`);
+      const whyTxt = b.rejectionSummary || (b.reasons || []).map(r => r.text || r).join('; ');
+      lines.push(`- ${b.archivo_original} [${b.badgeLabel || 'NO PERTENECE'}]${ctx ? ' (' + ctx + ')' : ''}: Por qué no es aceptado -> ${whyTxt}${b.rejectionAction ? ' | Acción: ' + b.rejectionAction : ''}`);
     });
   }
   lines.push('', 'ACCIONES REALIZADAS POR EL USUARIO:');
