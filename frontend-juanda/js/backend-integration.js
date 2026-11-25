@@ -17,7 +17,15 @@ const BACKEND_STATE = {
   expedienteMeta: null,
   fileEntries: [],
   viewerBlobUrl: null,
+  viewerActiveDocIndex: null,
+  viewerMovementFilter: 'ALL',
   selectedNodeId: null,
+  movementAnalysis: null,
+  activeMovementFilter: 'ALL',
+  activeWorkflowMovementId: null,
+  movementCoveDrafts: {},
+  manualMovementOverrides: {},
+  localZeroByteFiles: [],
   expedientesList: [],
   bitacoraList: [],
   filters: {
@@ -92,12 +100,227 @@ async function apiEliminarExpediente(dbId) {
   return res.json();
 }
 
-async function apiDescargarZipOrdenado(identificador) {
+function _dedupZipPath(pathStr, usedSet) {
+  let cleanPath = String(pathStr || '').replace(/^\/+/, '');
+  if (!usedSet.has(cleanPath)) {
+    usedSet.add(cleanPath);
+    return cleanPath;
+  }
+  const slashIdx = cleanPath.lastIndexOf('/');
+  const dir = slashIdx >= 0 ? cleanPath.slice(0, slashIdx + 1) : '';
+  const base = slashIdx >= 0 ? cleanPath.slice(slashIdx + 1) : cleanPath;
+  const dotIdx = base.lastIndexOf('.');
+  const stem = dotIdx > 0 ? base.slice(0, dotIdx) : base;
+  const ext = dotIdx > 0 ? base.slice(dotIdx) : '';
+  let n = 2;
+  let candidate = `${dir}${stem}_(${n})${ext}`;
+  while (usedSet.has(candidate)) {
+    n += 1;
+    candidate = `${dir}${stem}_(${n})${ext}`;
+  }
+  usedSet.add(candidate);
+  return candidate;
+}
+
+async function reorganizarZipPorMovimientos(srcZipData, analysis, movementFilterId = null) {
+  if (typeof JSZip === 'undefined') {
+    throw new Error('JSZip no está disponible para reorganizar el paquete por movimientos.');
+  }
+  const srcZip = await JSZip.loadAsync(srcZipData);
+  const outZip = new JSZip();
+  const usedOutPaths = new Set();
+  const docMetaList = (analysis?.docMetaList || []).filter(m => !m.isLocalOnly);
+  const usedDocKeys = new Set();
+
+  let dictamenBytes = null;
+  let indiceBytes = null;
+  const entries = [];
+  srcZip.forEach((relPath, zipEntry) => {
+    if (!zipEntry.dir) entries.push({ relPath, zipEntry });
+  });
+
+  const findDocMetaForZipEntry = (relPath) => {
+    const normRel = _normPathLower(relPath);
+    const baseRel = _basenameLower(relPath);
+    const matchers = [
+      (m) => {
+        const dst = _normPathLower(m.ruta_destino_zip || `${m.carpeta_normativa}/${m.nombre_estandarizado}`);
+        return Boolean(dst) && (normRel === dst || normRel.endsWith('/' + dst));
+      },
+      (m) => {
+        const std = _basenameLower(m.nombre_estandarizado);
+        return Boolean(std) && baseRel === std;
+      },
+      (m) => {
+        const orig = _basenameLower(m.archivo_original);
+        return Boolean(orig) && baseRel === orig;
+      }
+    ];
+    for (const fn of matchers) {
+      const found = docMetaList.find(m => !usedDocKeys.has(m.docKey) && fn(m));
+      if (found) {
+        usedDocKeys.add(found.docKey);
+        return found;
+      }
+    }
+    return null;
+  };
+
+  for (const { relPath, zipEntry } of entries) {
+    const normRel = _normPathLower(relPath);
+    const baseRel = _basenameLower(relPath);
+    if (!baseRel || normRel.includes('__macosx/') || baseRel === '.ds_store' || baseRel === 'thumbs.db') {
+      continue;
+    }
+    const u8 = await zipEntry.async('uint8array');
+    if (baseRel === '00_dictamen_auditoria_y_cumplimiento.json') {
+      dictamenBytes = u8;
+      continue;
+    }
+    if (baseRel === '00_indice_expediente.txt') {
+      indiceBytes = u8;
+      continue;
+    }
+
+    const metaMatch = findDocMetaForZipEntry(relPath);
+    if (metaMatch) {
+      if (movementFilterId === 'ANOMALIES' && !metaMatch.isBad) continue;
+      if (movementFilterId && movementFilterId !== 'ANOMALIES' && metaMatch.movementId !== movementFilterId) continue;
+      const targetPath = _dedupZipPath(metaMatch.zipPathByMovement, usedOutPaths);
+      outZip.file(targetPath, u8);
+    } else if (!movementFilterId) {
+      const fallbackFolder = analysis?.movements?.[0]?.folderName || 'MOV_01_EXPEDIENTE';
+      const targetPath = _dedupZipPath(`${fallbackFolder}/${relPath.replace(/^\/+/, '')}`, usedOutPaths);
+      outZip.file(targetPath, u8);
+    }
+  }
+
+  const allMovements = Array.isArray(analysis?.movements) ? analysis.movements : [];
+  const includedMovs = movementFilterId === 'ANOMALIES'
+    ? []
+    : movementFilterId
+    ? allMovements.filter(m => m.id === movementFilterId)
+    : allMovements;
+
+  for (const mv of includedMovs) {
+    if (dictamenBytes) {
+      outZip.file(_dedupZipPath(`${mv.folderName}/00_DICTAMEN_AUDITORIA_Y_CUMPLIMIENTO.json`, usedOutPaths), dictamenBytes);
+    }
+    if (indiceBytes) {
+      outZip.file(_dedupZipPath(`${mv.folderName}/00_INDICE_EXPEDIENTE.txt`, usedOutPaths), indiceBytes);
+    }
+  }
+
+  const badDocs = Array.isArray(analysis?.badDocs) ? analysis.badDocs : [];
+  if ((!movementFilterId || movementFilterId === 'ANOMALIES') && badDocs.length > 0) {
+    const rejectLines = [
+      'REPORTE DE DOCUMENTOS CON ERROR O QUE NO PERTENECEN AL EXPEDIENTE',
+      `Generado: ${new Date().toISOString()}`,
+      `Total detectados en rojo: ${badDocs.length}`,
+      '========================================================================',
+      ''
+    ];
+    badDocs.forEach((b, i) => {
+      rejectLines.push(`${i + 1}. ${b.archivo_original} [${b.badgeLabel || 'NO PERTENECE'}]`);
+      rejectLines.push(`   Motivo(s): ${(b.reasons || []).map(r => r.text || r).join(' | ')}`);
+      rejectLines.push(`   Ubicación sugerida: ${b.zipPathByMovement || '99_DOCUMENTOS_CON_ERROR_O_NO_PERTENECEN/' + b.archivo_original}`);
+      if (b.isLocalOnly) rejectLines.push('   Nota: Archivo de 0 bytes detectado localmente (no contiene bytes válidos).');
+      rejectLines.push('');
+    });
+    outZip.file(
+      _dedupZipPath('99_DOCUMENTOS_CON_ERROR_O_NO_PERTENECEN/00_REPORTE_DOCUMENTOS_RECHAZADOS.txt', usedOutPaths),
+      rejectLines.join('\n')
+    );
+  }
+
+  const stats = analysis?.stats || {};
+  const resumenPayload = {
+    generado_en: new Date().toISOString(),
+    filtro_movimiento: movementFilterId || 'TODOS_LOS_MOVIMIENTOS',
+    estadisticas: {
+      movimientos_detectados: stats.totalMovements || allMovements.length,
+      total_archivos_evaluados: stats.totalFilesEvaluated || 0,
+      documentos_validos: stats.validDocsCount || 0,
+      documentos_en_rojo: stats.badDocsCount || badDocs.length,
+      porcentaje_en_rojo: stats.badDocsPct || 0,
+      faltantes_anexo22: stats.phantomMissingCount || 0
+    },
+    movimientos: includedMovs.map(mv => ({
+      id: mv.id,
+      carpeta_nivel_1: mv.folderName,
+      pedimento: mv.pedimento || null,
+      cve_pedimento: mv.cvePedimento || null,
+      rfc: mv.rfc || null,
+      patente: mv.patente || null,
+      aduana: mv.aduana || null,
+      fechas: mv.dateLabel || null,
+      materiales_detectados: Array.from(mv.materialTokens || []).slice(0, 12),
+      fracciones: Array.from(mv.fracciones || []),
+      total_documentos: mv.docIndices.length
+    })),
+    documentos: (analysis?.docMetaList || []).map(d => ({
+      archivo: d.archivo_original,
+      movimiento: d.movementId,
+      carpeta_normativa: d.carpeta_normativa,
+      ruta_zip: d.zipPathByMovement,
+      fecha_detectada: d.detectedDate || null,
+      material_detectado: d.materialPreview || null,
+      fracciones: d.fracciones || [],
+      criterio_asignacion: d.matchSummary || null,
+      en_rojo: Boolean(d.isBad)
+    })),
+    documentos_en_rojo: badDocs.map(b => ({
+      archivo: b.archivo_original,
+      clasificacion_anomalia: b.badgeLabel || 'NO PERTENECE',
+      fecha_detectada: b.detectedDate || null,
+      material_detectado: b.materialPreview || null,
+      motivos: (b.reasons || []).map(r => r.text || r),
+      ruta_zip: b.zipPathByMovement
+    }))
+  };
+  outZip.file(
+    _dedupZipPath('00_RESUMEN_MOVIMIENTOS_Y_ESTADISTICAS.json', usedOutPaths),
+    JSON.stringify(resumenPayload, null, 2)
+  );
+
+  const indexLines = [
+    'INDICE DE EXPEDIENTE ORDENADO POR MOVIMIENTOS (NIVEL 1) Y CARPETAS NORMATIVAS (NIVEL 2)',
+    `Generado: ${new Date().toISOString()}`,
+    `Movimientos detectados: ${allMovements.length} | Validos: ${stats.validDocsCount || 0} | En rojo / No pertenecen: ${badDocs.length} (${stats.badDocsPct || 0}%)`,
+    '========================================================================================',
+    ''
+  ];
+  includedMovs.forEach(mv => {
+    const extraMov = [mv.dateLabel ? `Fechas: ${mv.dateLabel}` : '', mv.materialSummary ? `Material: ${mv.materialSummary}` : ''].filter(Boolean).join(' | ');
+    indexLines.push(`[NIVEL 1] ${mv.folderName}/  (Pedimento: ${mv.pedimento || 'SIN_PEDIMENTO'} | Clave: ${mv.cvePedimento || 'DESC'} | RFC: ${mv.rfc || 'SIN_RFC'} | ${mv.docIndices.length} archivo(s)${extraMov ? ' | ' + extraMov : ''})`);
+    const mvDocs = (analysis?.docMetaList || []).filter(m => !m.isLocalOnly && !m.isBad && m.movementId === mv.id);
+    mvDocs.forEach(m => {
+      const ctx = [m.detectedDate ? `fecha:${m.detectedDate}` : '', m.materialPreview ? `mat:${m.materialPreview}` : ''].filter(Boolean).join(' · ');
+      indexLines.push(`   -> ${m.carpeta_normativa}/${m.nombre_estandarizado}  (orig: ${m.archivo_original}${ctx ? ' | ' + ctx : ''})`);
+    });
+    indexLines.push('');
+  });
+  if (badDocs.length > 0 && (!movementFilterId || movementFilterId === 'ANOMALIES')) {
+    indexLines.push(`[ALERTA ROJA] 99_DOCUMENTOS_CON_ERROR_O_NO_PERTENECEN/ (${badDocs.length} archivo(s))`);
+    badDocs.forEach(b => {
+      indexLines.push(`   -> ${b.archivo_original} [${b.badgeLabel || 'NO PERTENECE'}]: ${(b.reasons || []).map(r => r.text || r).join('; ')}`);
+    });
+  }
+  outZip.file(_dedupZipPath('00_INDICE_MOVIMIENTOS.txt', usedOutPaths), indexLines.join('\n'));
+
+  const u8Out = await outZip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' });
+  const blob = typeof Blob !== 'undefined' ? new Blob([u8Out], { type: 'application/zip' }) : null;
+  const filePaths = Object.keys(outZip.files).filter(p => !outZip.files[p].dir).sort();
+  return { blob, uint8array: u8Out, filePaths };
+}
+
+async function apiDescargarZipOrdenado(identificador, movementFilterId = null) {
   if (!identificador) {
-    showToast('Primero analiza o selecciona un expediente para exportar su .ZIP ordenado.', 'error');
+    showToast('Primero analiza o selecciona un expediente para exportar su .ZIP por movimientos.', 'error');
     return;
   }
-  showToast(`Generando paquete .ZIP ordenado anti-multas para expediente #${identificador}...`, 'info');
+  const scopeLabel = movementFilterId ? ` (${movementFilterId})` : '';
+  showToast(`Generando paquete .ZIP organizado por movimientos para expediente #${identificador}${scopeLabel}...`, 'info');
   const res = await fetch(
     `${API_BASE_URL}/expedientes/${encodeURIComponent(String(identificador))}/exportar-zip`
   );
@@ -106,12 +329,64 @@ async function apiDescargarZipOrdenado(identificador) {
     throw new Error(err.detail || 'No se pudo exportar el paquete ZIP ordenado');
   }
 
-  const blob = await res.blob();
+  const srcArrayBuffer = await res.arrayBuffer();
   const disposition = res.headers.get('Content-Disposition') || '';
   const match = disposition.match(/filename="?([^"]+)"?/i);
-  const filename = match ? match[1] : `EXPEDIENTE_${identificador}_ORDENADO.zip`;
+  let filename = match ? match[1] : `EXPEDIENTE_${identificador}_ORDENADO.zip`;
+  let finalBlob = null;
 
-  const url = window.URL.createObjectURL(blob);
+  if (typeof JSZip !== 'undefined') {
+    try {
+      let analysis = null;
+      const isCurrentActive = (
+        String(identificador) === String(BACKEND_STATE.currentExpedienteId) ||
+        String(identificador) === String(BACKEND_STATE.currentGraph?.expediente_db_id)
+      );
+      if (isCurrentActive && BACKEND_STATE.movementAnalysis) {
+        analysis = BACKEND_STATE.movementAnalysis;
+      } else if (typeof analizarMovimientosYAnomalias === 'function') {
+        const tmpZip = await JSZip.loadAsync(srcArrayBuffer);
+        let fallbackGraph = null;
+        const dictEntry = Object.values(tmpZip.files).find(f => !f.dir && _basenameLower(f.name) === '00_dictamen_auditoria_y_cumplimiento.json');
+        if (dictEntry) {
+          try {
+            const parsedDict = JSON.parse(await dictEntry.async('string'));
+            if (parsedDict && (parsedDict.estructura_ordenada || parsedDict.grafo || parsedDict.identidad)) {
+              fallbackGraph = parsedDict.grafo || parsedDict;
+            }
+          } catch (_) {}
+        }
+        if (!fallbackGraph && typeof apiObtenerExpedienteDetalle === 'function') {
+          try {
+            const det = await apiObtenerExpedienteDetalle(identificador);
+            fallbackGraph = det?.grafo || null;
+          } catch (_) {}
+        }
+        if (fallbackGraph) {
+          analysis = analizarMovimientosYAnomalias(fallbackGraph, { storeInState: false });
+        }
+      }
+
+      if (analysis) {
+        const resZip = await reorganizarZipPorMovimientos(srcArrayBuffer, analysis, movementFilterId);
+        finalBlob = resZip.blob;
+        if (movementFilterId) {
+          const mv = (analysis.movements || []).find(m => m.id === movementFilterId);
+          filename = mv ? `${mv.folderName}.zip` : `EXPEDIENTE_${identificador}_${movementFilterId}.zip`;
+        } else {
+          filename = filename.replace(/\.zip$/i, '') + '_POR_MOVIMIENTOS.zip';
+        }
+      }
+    } catch (reorgErr) {
+      console.warn('No se pudo reorganizar ZIP por movimientos en cliente, usando descarga directa:', reorgErr);
+    }
+  }
+
+  if (!finalBlob) {
+    finalBlob = new Blob([srcArrayBuffer], { type: 'application/zip' });
+  }
+
+  const url = window.URL.createObjectURL(finalBlob);
   const a = document.createElement('a');
   a.href = url;
   a.download = filename;
@@ -120,9 +395,9 @@ async function apiDescargarZipOrdenado(identificador) {
   a.remove();
   window.URL.revokeObjectURL(url);
   if (typeof window.recordWorkflowAction === 'function') {
-    window.recordWorkflowAction('buzon', 'Descargó paquete .ZIP ordenado anti-multas', filename);
+    window.recordWorkflowAction('buzon', 'Descargó paquete .ZIP separado por movimientos', filename);
   }
-  showToast(`✓ Paquete descargado: ${filename} (con archivos originales intactos + dictamen JSON + índice TXT)`, 'success');
+  showToast(`✓ Paquete descargado: ${filename} (Nivel 1: Movimientos -> Nivel 2: Carpetas normativas)`, 'success');
   await refreshHistorialYBitacora();
 }
 
@@ -273,14 +548,20 @@ function renderBackendHealthBanner() {
 
 const OS_JUNK_BASENAMES = new Set(['.ds_store', 'thumbs.db', 'desktop.ini', '.localized']);
 
-function esArchivoSistemaOBasura(file, relPath = '') {
+function esBasuraSistemaOperativo(file, relPath = '') {
   const name = (file?.name || '').trim();
   const lower = name.toLowerCase();
   const pathLower = String(relPath || name).replace(/\\/g, '/').toLowerCase();
-  if (!name || file.size === 0) return true;
+  if (!name) return true;
   if (lower.startsWith('.') || lower.startsWith('._')) return true;
   if (OS_JUNK_BASENAMES.has(lower)) return true;
   if (pathLower.includes('__macosx/')) return true;
+  return false;
+}
+
+function esArchivoSistemaOBasura(file, relPath = '') {
+  if (esBasuraSistemaOperativo(file, relPath)) return true;
+  if (file?.size === 0) return true;
   return false;
 }
 
@@ -291,6 +572,14 @@ function limpiarExpedienteActual(silent = false) {
     BACKEND_STATE.currentExpedienteId = null;
     BACKEND_STATE.expedienteMeta = null;
     BACKEND_STATE.fileEntries = [];
+    BACKEND_STATE.movementAnalysis = null;
+    BACKEND_STATE.activeMovementFilter = 'ALL';
+    BACKEND_STATE.activeWorkflowMovementId = null;
+    BACKEND_STATE.movementCoveDrafts = {};
+    BACKEND_STATE.manualMovementOverrides = {};
+    BACKEND_STATE.localZeroByteFiles = [];
+    BACKEND_STATE.viewerActiveDocIndex = null;
+    BACKEND_STATE.viewerMovementFilter = 'ALL';
     if (BACKEND_STATE.viewerBlobUrl) {
       try {
         URL.revokeObjectURL(BACKEND_STATE.viewerBlobUrl);
@@ -299,10 +588,24 @@ function limpiarExpedienteActual(silent = false) {
     }
     BACKEND_STATE.selectedNodeId = null;
 
+    ['wf-movement-context-bar', 'cove-movement-context-bar', 'sat-movement-context-bar', 'mve-movement-context-bar'].forEach(barId => {
+      const barEl = document.getElementById(barId);
+      if (barEl) {
+        barEl.innerHTML = '';
+        barEl.classList.add('hidden');
+      }
+    });
+
     const dash = document.getElementById('backend-analysis-dashboard');
     if (dash) {
       dash.innerHTML = '';
       dash.classList.add('hidden');
+    }
+
+    const movTabs = document.getElementById('buzon-movement-tabs');
+    if (movTabs) {
+      movTabs.innerHTML = '';
+      movTabs.classList.add('hidden');
     }
 
     const staging = document.getElementById('staging-pipeline-panel');
@@ -871,6 +1174,459 @@ function _enriquecerCoveConM3(cove, m3, fac505) {
   }
 }
 
+const ALLOWED_CUSTOMS_EXTENSIONS = new Set([
+  '.pdf', '.xml', '.m3', '.err', '.txt', '.xlsx', '.xls', '.csv'
+]);
+
+const GENERIC_RFCS = new Set(['XEXX010101000', 'XAXX010101000', 'SIN_RFC', 'DESC']);
+
+const MONTH_NAME_MAP = {
+  ene: 1, enero: 1, jan: 1, january: 1,
+  feb: 2, febrero: 2, february: 2,
+  mar: 3, marzo: 3, march: 3,
+  abr: 4, abril: 4, apr: 4, april: 4,
+  may: 5, mayo: 5,
+  jun: 6, junio: 6, june: 6,
+  jul: 7, julio: 7, jul: 7, july: 7,
+  ago: 8, agosto: 8, aug: 8, august: 8,
+  sep: 9, sept: 9, septiembre: 9, setiembre: 9, september: 9,
+  oct: 10, octubre: 10, october: 10,
+  nov: 11, noviembre: 11, november: 11,
+  dic: 12, diciembre: 12, dec: 12, december: 12
+};
+
+const MATERIAL_STOPWORDS = new Set([
+  'PEDIMENTO', 'FACTURA', 'INVOICE', 'MEXICO', 'ADUANA', 'ADUANAS', 'ADUANAL', 'TOTAL', 'CANTIDAD',
+  'PRECIO', 'VALOR', 'PESO', 'BRUTO', 'NETO', 'FECHA', 'NUMERO', 'CLIENTE', 'PROVEEDOR', 'DOMICILIO',
+  'CALLE', 'COLONIA', 'ESTADO', 'MUNICIPIO', 'LOCALIDAD', 'CODIGO', 'POSTAL', 'IMPORTE', 'MONEDA',
+  'DOLARES', 'PESOS', 'ORIGINAL', 'COPIA', 'PAGINA', 'DOCUMENTO', 'COMERCIAL', 'EXPORTACION',
+  'IMPORTACION', 'FEDERAL', 'CONTRIBUYENTE', 'REGISTRO', 'SERVICIO', 'ADMINISTRACION', 'TRIBUTARIA',
+  'VENTANILLA', 'UNICA', 'ANEXO', 'ARTICULO', 'FRACCION', 'ARANCELARIA', 'UNIDAD', 'MEDIDA',
+  'SUBTOTAL', 'DESCUENTO', 'IMPUESTO', 'IMPUESTOS', 'AGENTE', 'PATENTE', 'FOLIO', 'SERIE',
+  'CERTIFICADO', 'ORIGEN', 'CALIDAD', 'EMPAQUE', 'LISTA', 'PACKING', 'LIST', 'SHIPPING', 'BILL',
+  'LADING', 'WEIGHT', 'GROSS', 'QUANTITY', 'PRICE', 'AMOUNT', 'CURRENCY', 'COUNTRY', 'ORIGIN',
+  'DATE', 'PAGE', 'SHIPPER', 'CONSIGNEE', 'NOTIFY', 'ADDRESS', 'PHONE', 'EMAIL', 'TERMS',
+  'PAYMENT', 'SIGNATURE', 'COMPANY', 'CORP', 'INC', 'LLC', 'LTD', 'MXN', 'USD', 'EUR',
+  'PIEZA', 'PIEZAS', 'KILO', 'KILOS', 'KILOGRAMO', 'KILOGRAMOS', 'LITRO', 'LITROS', 'METRO',
+  'METROS', 'TONELADA', 'TONELADAS', 'CAJA', 'CAJAS', 'PALLET', 'PALLETS', 'BULTO', 'BULTOS',
+  'CONTENEDOR', 'CONTENEDORES', 'SELLO', 'INCOTERM', 'INCOTERMS', 'CFDI', 'COVE', 'VUCEM',
+  'SAAI', 'EDOCUMENT', 'MANIFESTACION', 'HOJA', 'CALCULO', 'DODA', 'PITA', 'CARTA', 'PORTE',
+  'ESCRITO', 'CUENTA', 'GASTOS', 'HONORARIOS', 'TIMBRADO', 'FISCAL', 'DIGITAL', 'COMPROBANTE',
+  'EMISOR', 'RECEPTOR', 'DESTINATARIO', 'IMPORTADOR', 'EXPORTADOR', 'NOMBRE', 'RAZON', 'SOCIAL',
+  'CLAVE', 'FORMA', 'METODO', 'PAGO', 'EXHIBICION', 'TRANSFERENCIA', 'ELECTRONICA', 'TRANSFER',
+  'XMLNS', 'SCHEMALOCATION', 'HTTP', 'HTTPS', 'UTF', 'ENCODING', 'VERSION', 'DEFINITIVA',
+  'TEMPORAL', 'RETORNO', 'REGIMEN', 'MERCANCIA', 'MERCANCIAS', 'DESCRIPCION', 'DESCRIPTION',
+  'MATERIAL', 'COMMODITY', 'PRODUCT', 'PRODUCTO', 'PRODUCTS', 'PARTIDA', 'PARTIDAS', 'ITEMS',
+  'ITEM', 'GRADE', 'ALLOY', 'UNIT', 'UNITS', 'PACK', 'PACKAGES', 'CARTON', 'CARTONS',
+  'ENERO', 'FEBRERO', 'MARZO', 'ABRIL', 'MAYO', 'JUNIO', 'JULIO', 'AGOSTO', 'SEPTIEMBRE',
+  'OCTUBRE', 'NOVIEMBRE', 'DICIEMBRE', 'JANUARY', 'FEBRUARY', 'MARCH', 'APRIL', 'JUNE',
+  'JULY', 'AUGUST', 'SEPTEMBER', 'OCTOBER', 'NOVEMBER', 'DECEMBER',
+  'ENDOBJ', 'STREAM', 'ENDSTREAM', 'XREF', 'TRAILER', 'STARTXREF', 'FONT', 'TYPE', 'SUBTYPE',
+  'FILTER', 'FLATEDECODE', 'LENGTH', 'MEDIABOX', 'RESOURCES', 'PROCSET', 'CONTENTS', 'PARENT',
+  'KIDS', 'COUNT', 'CATALOG', 'PAGES', 'CREATIONDATE', 'MODDATE', 'PRODUCER', 'CREATOR',
+  'TITLE', 'AUTHOR', 'SUBJECT', 'HELVETICA', 'ARIAL', 'TIMES', 'ROMAN', 'TRUE', 'FALSE',
+  'NULL', 'NONE', 'FROM', 'WITH', 'THIS', 'THAT', 'PARA', 'COMO', 'DESDE', 'HASTA', 'CUAL',
+  'ENTRE', 'SOBRE', 'TODO', 'TODOS', 'BAJO', 'PROTESTA', 'DECIR', 'VERDAD', 'EXPEDICION',
+  'EMISION', 'ENTREGA', 'EMBARQUE', 'GUIA', 'TRANSPORTISTA', 'ADUANALES', 'ELECTRONICO',
+  'ACUSE', 'RECIBO', 'VALIDACION', 'PREVALIDACION', 'SANCION', 'MULTA', 'TIEMPO'
+]);
+
+const SHORT_MATERIAL_CODES = new Set(['304', '316', 'PVC', 'ABS', 'PET', 'PCB', 'LED', 'MDF', 'A36', 'SAE', 'CNC']);
+
+function _obtenerExtensionLower(filename) {
+  const clean = String(filename || '').trim().toLowerCase();
+  const lastDot = clean.lastIndexOf('.');
+  if (lastDot <= 0 || lastDot === clean.length - 1) return '';
+  return clean.slice(lastDot);
+}
+
+function _esExtensionAduanalValida(extLower) {
+  if (!extLower) return false;
+  if (ALLOWED_CUSTOMS_EXTENSIONS.has(extLower)) return true;
+  return /^\.\d{3}$/.test(extLower);
+}
+
+function _decodificarBytesTexto(u8, encoding = 'utf-8', maxBytes = 600000) {
+  if (!u8 || u8.length === 0) return '';
+  const slice = u8.length > maxBytes ? u8.subarray(0, maxBytes) : u8;
+  if (typeof TextDecoder !== 'undefined') {
+    try {
+      return new TextDecoder(encoding).decode(slice);
+    } catch (_) {}
+  }
+  let out = '';
+  for (let i = 0; i < slice.length; i++) out += String.fromCharCode(slice[i]);
+  return out;
+}
+
+function _parseFlexibleDateString(raw) {
+  const direct = normalizarFechaIso(raw, { allowCompact: true });
+  if (direct) return direct;
+  const s = String(raw || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim().toLowerCase();
+  if (!s) return '';
+
+  let m = s.match(/^(\d{1,2})\s*[-\/\s]\s*(?:de\s+)?([a-z]{3,10})\s*[-\/\s,]*(?:de(?:l)?\s+)?(20\d{2})$/i);
+  if (m && MONTH_NAME_MAP[m[2]]) {
+    return normalizarFechaIso(`${m[3]}-${String(MONTH_NAME_MAP[m[2]]).padStart(2, '0')}-${String(m[1]).padStart(2, '0')}`);
+  }
+  m = s.match(/^([a-z]{3,10})\s+(\d{1,2}),?\s+(20\d{2})$/i);
+  if (m && MONTH_NAME_MAP[m[1]]) {
+    return normalizarFechaIso(`${m[3]}-${String(MONTH_NAME_MAP[m[1]]).padStart(2, '0')}-${String(m[2]).padStart(2, '0')}`);
+  }
+  return '';
+}
+
+function _extraerTodasLasFechasDeTexto(txt) {
+  const src = String(txt || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  if (!src) return { dates: [], primaryDate: '' };
+
+  const labeledDates = [];
+  const allDates = [];
+  const addDate = (iso, isLabeled = false) => {
+    if (!iso) return;
+    if (!allDates.includes(iso)) allDates.push(iso);
+    if (isLabeled && !labeledDates.includes(iso)) labeledDates.push(iso);
+  };
+
+  const labelRe = /(?:fecha\s*(?:de)?\s*(?:expedicion|emision|timbrado|pago|entrada|cruce|documento|factura)?|invoice\s*date|issue\s*date|ship(?:ping)?\s*date|date\s*of\s*issue|bl\s*date|fecha|date)\s*[:=\s"']*(\d{4}[-/]\d{2}[-/]\d{2}|\d{2}[-/]\d{2}[-/]\d{4}|\d{8}|\d{1,2}\s*(?:de\s+)?[a-z]{3,10}\s*(?:de\s+)?,?\s*20\d{2}|[a-z]{3,10}\s+\d{1,2},?\s+20\d{2})/gi;
+  let m;
+  while ((m = labelRe.exec(src)) !== null) {
+    addDate(_parseFlexibleDateString(m[1]), true);
+  }
+
+  const isoRe = /\b(20[0-3]\d[-/]\d{2}[-/]\d{2})\b/g;
+  while ((m = isoRe.exec(src)) !== null) {
+    addDate(normalizarFechaIso(m[1], { allowCompact: false }), false);
+  }
+
+  const dmyRe = /\b(\d{2}[-/]\d{2}[-/]20[0-3]\d)\b/g;
+  while ((m = dmyRe.exec(src)) !== null) {
+    addDate(normalizarFechaIso(m[1], { allowCompact: false }), false);
+  }
+
+  const textDmyRe = /\b(\d{1,2}\s*[-\/\s]\s*(?:de\s+)?[a-z]{3,10}\s*[-\/\s,]*(?:de(?:l)?\s+)?20[0-3]\d)\b/gi;
+  while ((m = textDmyRe.exec(src)) !== null) {
+    addDate(_parseFlexibleDateString(m[1]), false);
+  }
+
+  const textMdyRe = /\b([a-z]{3,10}\s+\d{1,2},?\s+20[0-3]\d)\b/gi;
+  while ((m = textMdyRe.exec(src)) !== null) {
+    addDate(_parseFlexibleDateString(m[1]), false);
+  }
+
+  return {
+    dates: allDates,
+    primaryDate: labeledDates[0] || allDates[0] || ''
+  };
+}
+
+function _diasEntreFechasIso(isoA, isoB) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(isoA || '')) || !/^\d{4}-\d{2}-\d{2}$/.test(String(isoB || ''))) {
+    return Infinity;
+  }
+  const tA = Date.parse(`${isoA}T00:00:00Z`);
+  const tB = Date.parse(`${isoB}T00:00:00Z`);
+  if (Number.isNaN(tA) || Number.isNaN(tB)) return Infinity;
+  return Math.round(Math.abs(tA - tB) / 86400000);
+}
+
+function _extraerFraccionesArancelarias(txt) {
+  const src = String(txt || '');
+  const found = new Set();
+  const isLikelyDate = (digits) => /^(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])$/.test(digits);
+
+  let m;
+  const dottedRe = /\b(\d{4})[.\s-](\d{2})[.\s-](\d{2})\b/g;
+  while ((m = dottedRe.exec(src)) !== null) {
+    const code = `${m[1]}${m[2]}${m[3]}`;
+    if (!isLikelyDate(code)) found.add(code);
+  }
+
+  const labeledRe = /(?:FRACCI[OÓ]N(?:\s*ARANCELARIA)?|HS\s*CODE|HTS|TARIFF(?:\s*CODE)?|NICO|SUBPARTIDA)\s*[:#|\-\s]*(\d{8})\b/gi;
+  while ((m = labeledRe.exec(src)) !== null) {
+    if (!isLikelyDate(m[1])) found.add(m[1]);
+  }
+  return Array.from(found);
+}
+
+function _extraerReferenciasComerciales(txt) {
+  const src = String(txt || '');
+  const found = new Set();
+  const pushRef = (raw) => {
+    const clean = String(raw || '').trim().toUpperCase().replace(/[^A-Z0-9\-\/]/g, '');
+    if (clean.length < 4 || clean.length > 26) return;
+    if (!/\d/.test(clean)) return;
+    if (/^\d{7}$/.test(clean)) return;
+    if (/^(?:19|20)\d{6}$/.test(clean)) return;
+    found.add(clean);
+  };
+
+  let m;
+  const refRe = /(?:INVOICE|FACTURA|REMISI[OÓ]N|PURCHASE\s*ORDER|ORDEN\s*DE\s*COMPRA|BILL\s*OF\s*LADING|CARTA\s*PORTE|AWB|GU[IÍ]A|B\/?L)\s*(?:NO\.?|NUM\.?|N[UÚ]MERO|#|:)?\s*[:#\-\s]*([A-Z0-9][A-Z0-9\-\/]{3,24})\b/gi;
+  while ((m = refRe.exec(src)) !== null) pushRef(m[1]);
+
+  const prefixedRe = /\b((?:INV|FAC|FACT|PO|BL|AWB|GUIA|REM)[-_][A-Z0-9\-]{3,20})\b/gi;
+  while ((m = prefixedRe.exec(src)) !== null) pushRef(m[1]);
+
+  return Array.from(found);
+}
+
+function _extraerTokensMaterial(txt, extraTexts = []) {
+  const weights = new Map();
+  const ingestText = (chunk, weight) => {
+    const norm = String(chunk || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase();
+    const rawTokens = norm.match(/\b[A-Z0-9]{3,20}\b/g) || [];
+    for (const tok of rawTokens) {
+      if (MATERIAL_STOPWORDS.has(tok)) continue;
+      if (/^\d+$/.test(tok) && !SHORT_MATERIAL_CODES.has(tok)) continue;
+      if (tok.length < 4 && !SHORT_MATERIAL_CODES.has(tok)) continue;
+      if (/^[A-ZÑ&]{3,4}\d{6}[A-Z0-9]{3}$/.test(tok)) continue;
+      if (/^COVE[A-Z0-9]{6,}$/.test(tok)) continue;
+      if (/^(?:19|20)\d{2}$/.test(tok)) continue;
+      if (/^[0-9A-F]{8,}$/.test(tok)) continue;
+      weights.set(tok, (weights.get(tok) || 0) + weight);
+    }
+  };
+
+  (extraTexts || []).forEach(t => ingestText(t, 4));
+  const lines = String(txt || '').split(/\r?\n/);
+  for (const ln of lines) {
+    const isMaterialLine = /(?:DESCRIP|MATERIAL|MERCAN|COMMODITY|PRODUCT|PARTIDA|GRADE|ALLOY|ITEM|GOODS|ESPECIFIC)/i.test(ln);
+    ingestText(ln, isMaterialLine ? 3 : 1);
+  }
+
+  const sorted = Array.from(weights.entries())
+    .sort((a, b) => b[1] - a[1] || b[0].length - a[0].length)
+    .map(e => e[0]);
+
+  const tokens = sorted.slice(0, 25);
+  return {
+    tokens,
+    preview: tokens.slice(0, 4).join(' · ')
+  };
+}
+
+function _detectarCarpetaNormativaPorContenido(txt, filename = '') {
+  const combined = `${filename || ''}\n${txt || ''}`;
+  if (/\b(PACKING\s*LIST|LISTA\s*DE\s*EMPAQUE|BILL\s*OF\s*LADING|AIR\s*WAYBILL|CARTA\s*PORTE|GU[IÍ]A\s*A[EÉ]REA|CONOCIMIENTO\s*DE\s*EMBARQUE)\b/i.test(combined)) {
+    return '04_Transporte_Logistica_y_Empaque';
+  }
+  if (/\b(MILL\s*TEST\s*REPORT|CERTIFICATE\s*OF\s*ANALYSIS|CERTIFICADO\s*DE\s*CALIDAD|CERTIFICADO\s*DE\s*ORIGEN|CERTIFICATION\s*OF\s*ORIGIN|T-?MEC|USMCA|MANIFESTACI[OÓ]N\s*DE\s*VALOR|HOJA\s*DE\s*C[AÁ]LCULO)\b/i.test(combined)) {
+    return '05_Valoracion_Art59_Origen_y_Calidad';
+  }
+  if (/\b(ACUSE\s*DE\s*VALOR|COMPROBANTE\s*DE\s*VALOR\s*ELECTR[OÓ]NICO|COMPROBANTE\s*VALOR\s*ELECTRONICO|E-?DOCUMENT|ACUSE\s*DE\s*EDOCUMENT)\b/i.test(combined)) {
+    return '03_Declaraciones_VUCEM_COVE_y_eDoc';
+  }
+  if (/\b(COMMERCIAL\s*INVOICE|FACTURA\s*COMERCIAL|COMPROBANTE\s*FISCAL\s*DIGITAL|CUENTA\s*DE\s*GASTOS)\b/i.test(combined)) {
+    return '02_Valor_Comercial_y_CFDI';
+  }
+  if (/\b(NUM\.?\s*PEDIMENTO|PEDIMENTO\s*DE\s*IMPORTACI[OÓ]N|PEDIMENTO\s*DE\s*EXPORTACI[OÓ]N|DISPOSITIVO\s*TECNOL[OÓ]GICO\s*PITA)\b/i.test(combined) || /^501\|/m.test(txt || '')) {
+    return '01_Pedimento_y_Despacho_SAAI';
+  }
+  return '';
+}
+
+async function _extraerTextoPdfProfundo(u8) {
+  const latinTxt = _decodificarBytesTexto(u8, 'latin1', 600000);
+  const metaDates = [];
+  const metaRe = /\/(?:CreationDate|ModDate)\s*\(\s*D:(\d{8})/gi;
+  let mm;
+  while ((mm = metaRe.exec(latinTxt)) !== null) {
+    const iso = normalizarFechaIso(mm[1], { allowCompact: true });
+    if (iso && !metaDates.includes(iso)) metaDates.push(iso);
+  }
+
+  const bodyNoMeta = latinTxt.replace(/\/(?:CreationDate|ModDate)\s*\([^)]*\)/gi, ' ');
+  const chunks = [bodyNoMeta];
+
+  const parenRe = /\(([^()\\]{3,160})\)/g;
+  const literalFragments = [];
+  let pm;
+  while ((pm = parenRe.exec(bodyNoMeta)) !== null && literalFragments.length < 1500) {
+    if (/[A-Za-z0-9]/.test(pm[1])) literalFragments.push(pm[1]);
+  }
+  if (literalFragments.length > 0) chunks.push(literalFragments.join(' '));
+
+  if (typeof DecompressionStream !== 'undefined' && typeof Response !== 'undefined') {
+    let searchFrom = 0;
+    let streamsChecked = 0;
+    while (streamsChecked < 24) {
+      const sIdx = latinTxt.indexOf('stream', searchFrom);
+      if (sIdx < 0) break;
+      const eIdx = latinTxt.indexOf('endstream', sIdx + 6);
+      if (eIdx < 0) break;
+      searchFrom = eIdx + 9;
+      streamsChecked += 1;
+
+      let startByte = sIdx + 6;
+      if (u8[startByte] === 13 && u8[startByte + 1] === 10) startByte += 2;
+      else if (u8[startByte] === 10 || u8[startByte] === 13) startByte += 1;
+      if (eIdx <= startByte || eIdx - startByte > 300000) continue;
+
+      try {
+        const compressedSlice = u8.subarray(startByte, eIdx);
+        const ds = new DecompressionStream('deflate');
+        const writer = ds.writable.getWriter();
+        writer.write(compressedSlice).catch(() => {});
+        writer.close().catch(() => {});
+        const decompBuf = await new Response(ds.readable).arrayBuffer();
+        const decompTxt = _decodificarBytesTexto(new Uint8Array(decompBuf), 'latin1', 200000);
+        const ops = [];
+        let om;
+        const opRe = /\(([^()\\]{2,180})\)/g;
+        while ((om = opRe.exec(decompTxt)) !== null && ops.length < 1200) {
+          ops.push(om[1]);
+        }
+        chunks.push(ops.length > 0 ? ops.join(' ') : decompTxt);
+      } catch (_) {}
+    }
+  }
+
+  return {
+    text: chunks.join('\n').slice(0, 450000),
+    metaDates
+  };
+}
+
+async function _extraerTextoXlsx(u8) {
+  if (!u8 || u8.length === 0 || typeof JSZip === 'undefined') return '';
+  try {
+    const zip = await JSZip.loadAsync(u8);
+    const out = [];
+    const shared = zip.file('xl/sharedStrings.xml');
+    if (shared) {
+      const sXml = await shared.async('string');
+      out.push(sXml.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
+    }
+    const sheets = Object.keys(zip.files)
+      .filter(n => /^xl\/worksheets\/sheet\d+\.xml$/i.test(n) && !zip.files[n].dir)
+      .sort()
+      .slice(0, 4);
+    for (const shName of sheets) {
+      const shXml = await zip.files[shName].async('string');
+      out.push(shXml.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
+    }
+    return out.join('\n').slice(0, 300000);
+  } catch (_) {
+    return '';
+  }
+}
+
+function _extraerRfcsDeTexto(txt) {
+  const found = new Set();
+  const matches = String(txt || '').toUpperCase().match(/\b([A-ZÑ&]{3,4}\d{6}[A-Z0-9]{3})\b/g) || [];
+  matches.forEach(rfc => {
+    if (!GENERIC_RFCS.has(rfc)) found.add(rfc);
+  });
+  return Array.from(found);
+}
+
+function _extraerPistasTextoAduanal(txt, allowFilenameTokens = false) {
+  const s = String(txt || '');
+  let pedimento = '';
+  let cvePedimento = '';
+  const mPedLabel = s.match(/NUM\.?\s*PEDIMENTO[:\s#|]*(?:\d{2}\s+\d{4}\s*)?(\d{7})\b/i);
+  if (mPedLabel) {
+    pedimento = mPedLabel[1];
+  } else {
+    const mPedPat = s.match(/\b\d{2}\s+\d{4}\s+(\d{7})\b/);
+    if (mPedPat) pedimento = mPedPat[1];
+  }
+  if (!pedimento && allowFilenameTokens) {
+    const mFilePed =
+      s.match(/(?:^|[_\-\s/])(?:PED|EXP|PEDIMENTO)[_\-]?(\d{7})(?:[^\d]|$)/i) ||
+      s.match(/(?:^|\/)m(\d{7})\.\d{3}(?:$)/i);
+    if (mFilePed) pedimento = mFilePed[1];
+  }
+
+  const mCve = s.match(/(?:CVE\.?\s*PEDIMENTO|CLAVE\s*PED)[:\s#|]*\b(A1|IN|V1|RT|R1|AF|F4|BO)\b/i);
+  if (mCve) cvePedimento = mCve[1].toUpperCase();
+
+  const rfcs = _extraerRfcsDeTexto(s);
+  const coveMatches = s.toUpperCase().match(/\b(COVE[A-Z0-9]{6,})\b/g) || [];
+  return {
+    pedimento,
+    cvePedimento,
+    rfcs,
+    coveFolios: Array.from(new Set(coveMatches))
+  };
+}
+
+function _limpiarTokenCarpetaMovimiento(valor, fallback = 'MOVIMIENTO') {
+  const clean = String(valor || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^A-Za-z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return clean || fallback;
+}
+
+function _extraerSegmentosCarpetaSinNormativas(rutaStr) {
+  const norm = String(rutaStr || '').replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!norm.includes('/')) return [];
+  const parts = norm.split('/').filter(Boolean);
+  if (parts.length <= 1) return [];
+  const dirs = parts.slice(0, -1);
+  return dirs.filter(seg => !/^0[1-5]_/.test(seg) && seg.toUpperCase() !== '99_DOCUMENTOS_CON_ERROR_O_NO_PERTENECEN');
+}
+
+function _mergeUniqueArray(target, items) {
+  (items || []).forEach(v => {
+    if (v && !target.includes(v)) target.push(v);
+  });
+}
+
+async function _sha256HexFromUint8(u8) {
+  if (!u8 || u8.length === 0) return '';
+  try {
+    if (typeof crypto !== 'undefined' && crypto.subtle && typeof crypto.subtle.digest === 'function') {
+      const copy = new Uint8Array(u8.length);
+      copy.set(u8);
+      const buf = await crypto.subtle.digest('SHA-256', copy.buffer);
+      return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+    }
+  } catch (_) {}
+  return '';
+}
+
+async function _desempaquetarZipLocal(zipSource, sourceZipName, prefixPath = '', depth = 0) {
+  const unpacked = [];
+  if (depth > 3 || typeof JSZip === 'undefined') return unpacked;
+  try {
+    const zip = await JSZip.loadAsync(zipSource);
+    const zipNames = Object.keys(zip.files).sort();
+    for (const zPath of zipNames) {
+      const zObj = zip.files[zPath];
+      if (zObj.dir) continue;
+      const baseName = zPath.split('/').pop() || zPath;
+      if (esBasuraSistemaOperativo({ name: baseName, size: 1 }, zPath)) continue;
+      const combinedRel = prefixPath ? `${prefixPath}::${zPath}` : zPath;
+      if (baseName.toLowerCase().endsWith('.zip')) {
+        try {
+          const nestedU8 = await zObj.async('uint8array');
+          const nested = await _desempaquetarZipLocal(nestedU8, baseName, combinedRel, depth + 1);
+          unpacked.push(...nested);
+          continue;
+        } catch (nestedErr) {
+          console.warn('No se pudo descomprimir ZIP anidado:', baseName, nestedErr);
+        }
+      }
+      unpacked.push({
+        name: baseName,
+        relPath: combinedRel,
+        sourceZip: sourceZipName,
+        sha256: '',
+        byteLength: null,
+        getText: () => zObj.async('string'),
+        getUint8: () => zObj.async('uint8array')
+      });
+    }
+  } catch (err) {
+    console.warn('No se pudo inspeccionar ZIP localmente:', sourceZipName, err);
+  }
+  return unpacked;
+}
+
 async function inspeccionarArchivosExpedienteLocal(files) {
   const meta = {
     fechaExpedicion: '',
@@ -880,43 +1636,180 @@ async function inspeccionarArchivosExpedienteLocal(files) {
     taxId505: '',
     proveedor505: '',
     m3: null,
+    m3List: [],
     coveList: [],
+    satCfdiList: [],
     selectedIndex: 0,
     satCfdiByUuid: {},
-    sourceLabel: ''
+    sourceLabel: '',
+    fileHints: {},
+    fileHintsBySha256: {},
+    sourceZips: []
   };
 
+  const sourceZipSet = new Set();
   const entries = [];
   for (const f of files || []) {
     const rel = f._relativePath || f.webkitRelativePath || f.name;
     const lower = String(f.name || '').toLowerCase();
     if (lower.endsWith('.zip') && typeof JSZip !== 'undefined') {
-      try {
-        const zip = await JSZip.loadAsync(f);
-        const zipNames = Object.keys(zip.files).sort();
-        for (const zPath of zipNames) {
-          const zObj = zip.files[zPath];
-          if (zObj.dir) continue;
-          const baseName = zPath.split('/').pop() || zPath;
-          if (esArchivoSistemaOBasura({ name: baseName, size: 1 }, zPath)) continue;
-          entries.push({
-            name: baseName,
-            relPath: zPath,
-            getText: () => zObj.async('string'),
-            getUint8: () => zObj.async('uint8array')
-          });
-        }
+      sourceZipSet.add(f.name);
+      const zipEntries = await _desempaquetarZipLocal(f, f.name, '', 0);
+      if (zipEntries.length > 0) {
+        entries.push(...zipEntries);
         continue;
-      } catch (err) {
-        console.warn('No se pudo inspeccionar ZIP localmente:', err);
       }
     }
     entries.push({
       name: f.name,
       relPath: rel,
+      sourceZip: '',
+      sha256: '',
+      byteLength: Number(f.size) || null,
       getText: () => f.text(),
       getUint8: async () => new Uint8Array(await f.arrayBuffer())
     });
+  }
+  meta.sourceZips = Array.from(sourceZipSet);
+
+  const ensureHint = (e) => {
+    const ext = _obtenerExtensionLower(e.name);
+    const keyPath = _normPathLower(e.relPath || e.name);
+    const keyZipPath = e.sourceZip ? _normPathLower(`${e.sourceZip}/${e.relPath || e.name}`) : '';
+    const keyBase = _basenameLower(e.name);
+    const nameHints = _extraerPistasTextoAduanal(e.relPath || e.name, true);
+    const nameDates = _extraerTodasLasFechasDeTexto(e.relPath || e.name);
+    const hint = {
+      name: e.name,
+      relPath: e.relPath || e.name,
+      sourceZip: e.sourceZip || '',
+      extension: ext,
+      byteLength: null,
+      sha256: '',
+      isForeignExtension: !_esExtensionAduanalValida(ext),
+      isCorrupt: false,
+      corruptReason: '',
+      isUnrelatedXml: false,
+      pedimento: nameHints.pedimento,
+      cvePedimento: nameHints.cvePedimento,
+      rfcs: [...nameHints.rfcs],
+      coveFolios: [...nameHints.coveFolios],
+      dates: [...nameDates.dates],
+      primaryDate: nameDates.primaryDate,
+      metaDates: [],
+      fracciones: [],
+      invoiceRefs: [],
+      materialTokens: [],
+      materialPreview: '',
+      supplierTokens: [],
+      contentFolderHint: '',
+      dirSegments: _extraerSegmentosCarpetaSinNormativas(String(e.relPath || e.name).replace(/::/g, '/'))
+    };
+    if (keyPath) meta.fileHints[keyPath] = hint;
+    if (keyZipPath) meta.fileHints[keyZipPath] = hint;
+    if (keyBase && !meta.fileHints[keyBase]) meta.fileHints[keyBase] = hint;
+    e._hint = hint;
+    return hint;
+  };
+
+  const enriquecerHintConContenido = (hint, txt, extraMaterialTexts = [], metaDates = []) => {
+    if (!hint) return;
+    const fRes = _extraerTodasLasFechasDeTexto(txt);
+    _mergeUniqueArray(hint.dates, fRes.dates);
+    if (!hint.primaryDate && fRes.primaryDate) hint.primaryDate = fRes.primaryDate;
+    if (Array.isArray(metaDates) && metaDates.length > 0) {
+      _mergeUniqueArray(hint.metaDates, metaDates);
+    }
+
+    const pHints = _extraerPistasTextoAduanal(txt, false);
+    if (!hint.pedimento && pHints.pedimento) hint.pedimento = pHints.pedimento;
+    if (!hint.cvePedimento && pHints.cvePedimento) hint.cvePedimento = pHints.cvePedimento;
+    _mergeUniqueArray(hint.rfcs, pHints.rfcs);
+    _mergeUniqueArray(hint.coveFolios, pHints.coveFolios);
+
+    _mergeUniqueArray(hint.fracciones, _extraerFraccionesArancelarias(txt));
+    _mergeUniqueArray(hint.invoiceRefs, _extraerReferenciasComerciales(txt));
+
+    const mat = _extraerTokensMaterial(txt, extraMaterialTexts);
+    if (mat.tokens.length > 0) {
+      _mergeUniqueArray(hint.materialTokens, mat.tokens);
+      hint.materialPreview = hint.materialTokens.slice(0, 4).join(' · ');
+    }
+    if (!hint.contentFolderHint) {
+      hint.contentFolderHint = _detectarCarpetaNormativaPorContenido(txt, hint.name);
+    }
+  };
+
+  for (const e of entries) {
+    const hint = ensureHint(e);
+    const u8 = await e.getUint8().catch(() => null);
+    hint.byteLength = u8 ? u8.length : 0;
+    e.byteLength = hint.byteLength;
+    if (!u8 || u8.length === 0) {
+      hint.isCorrupt = true;
+      hint.corruptReason = 'Archivo vacío (0 bytes) o dañado';
+      continue;
+    }
+    e._cachedU8 = u8;
+    const shaHex = await _sha256HexFromUint8(u8);
+    if (shaHex) {
+      e.sha256 = shaHex;
+      hint.sha256 = shaHex;
+      meta.fileHintsBySha256[shaHex] = hint;
+    }
+
+    if (hint.extension === '.pdf') {
+      const headerTxt = _decodificarBytesTexto(u8, 'latin1', 1024);
+      if (!headerTxt.includes('%PDF-')) {
+        hint.isCorrupt = true;
+        hint.corruptReason = 'PDF dañado o cabecera %PDF- inválida';
+        continue;
+      }
+      e._cachedU8 = u8;
+      const pdfExtracted = await _extraerTextoPdfProfundo(u8);
+      enriquecerHintConContenido(hint, pdfExtracted.text, [], pdfExtracted.metaDates);
+      if (!hint.primaryDate && pdfExtracted.metaDates.length > 0) {
+        hint.primaryDate = pdfExtracted.metaDates[0];
+        _mergeUniqueArray(hint.dates, pdfExtracted.metaDates);
+      }
+    } else if (hint.extension === '.xml') {
+      const txt = _decodificarBytesTexto(u8, 'utf-8', 600000);
+      e._cachedText = txt;
+      const trimmed = txt.trim();
+      let xmlBad = !trimmed.startsWith('<') || !trimmed.includes('>') || !/<[a-zA-Z_:][\w:.-]*[\s/>]/.test(trimmed);
+      if (!xmlBad && typeof DOMParser !== 'undefined') {
+        try {
+          const docXml = new DOMParser().parseFromString(txt, 'application/xml');
+          if (docXml.getElementsByTagName('parsererror').length > 0) xmlBad = true;
+        } catch (_) {
+          xmlBad = true;
+        }
+      }
+      if (xmlBad) {
+        hint.isCorrupt = true;
+        hint.corruptReason = 'XML mal formado o archivo corrupto';
+        continue;
+      }
+      const lowerTxt = txt.toLowerCase();
+      const hasCustomsTag = /(cfdi|comprobante|cove|ventanillaunica|pedimento|edocument|recibo|envio|tfd:|factura|vucem)/i.test(lowerTxt);
+      if (!hasCustomsTag) {
+        hint.isUnrelatedXml = true;
+      }
+      const extraXmlTexts = [];
+      let mDesc;
+      const descXmlRe = /<(?:[a-z0-9_]+:)?descripcionGenerica>([^<]+)<|(?:Descripcion|descripcion|Concepto)="([^"]+)"/gi;
+      while ((mDesc = descXmlRe.exec(txt)) !== null) {
+        extraXmlTexts.push(mDesc[1] || mDesc[2]);
+      }
+      enriquecerHintConContenido(hint, txt, extraXmlTexts);
+    } else if (hint.extension === '.xlsx') {
+      const xTxt = await _extraerTextoXlsx(u8);
+      if (xTxt) enriquecerHintConContenido(hint, xTxt, [xTxt]);
+    } else if (!hint.isForeignExtension) {
+      const txt = _decodificarBytesTexto(u8, 'utf-8', 600000);
+      e._cachedText = txt;
+      enriquecerHintConContenido(hint, txt);
+    }
   }
 
   // 1. Parsear todos los COVE_XML y CFDI_XML comerciales (excluyendo cuenta de gastos -CG-)
@@ -926,8 +1819,8 @@ async function inspeccionarArchivosExpedienteLocal(files) {
 
   for (const e of entries) {
     const lower = e.name.toLowerCase();
-    if (!lower.endsWith('.xml')) continue;
-    const txt = await e.getText().catch(() => '');
+    if (!lower.endsWith('.xml') || e._hint?.isCorrupt || e._hint?.isUnrelatedXml) continue;
+    const txt = e._cachedText !== undefined ? e._cachedText : await e.getText().catch(() => '');
     if (!txt) continue;
 
     if (esXmlCuentaGastos(e.name, txt)) {
@@ -940,6 +1833,29 @@ async function inspeccionarArchivosExpedienteLocal(files) {
       if (parsedCoves.length > 0) {
         parsedCoves.forEach(cRec => {
           cRec._sourceLabel = `XML COVE (${e.name})`;
+          cRec._sourceRelPath = e.relPath || e.name;
+          cRec._sourceName = e.name;
+          cRec._sourceSha256 = e.sha256 || '';
+          cRec._sourceZip = e.sourceZip || '';
+          cRec._pedimentoHint = e._hint?.pedimento || '';
+          if (e._hint) {
+            if (cRec.fechaExpedicion) {
+              _mergeUniqueArray(e._hint.dates, [cRec.fechaExpedicion]);
+              e._hint.primaryDate = cRec.fechaExpedicion;
+            }
+            if (cRec.numeroFacturaOriginal) _mergeUniqueArray(e._hint.invoiceRefs, [String(cRec.numeroFacturaOriginal).toUpperCase()]);
+            if (cRec.emisor?.nombre) _mergeUniqueArray(e._hint.supplierTokens, _extraerTokensMaterial(cRec.emisor.nombre).tokens);
+            const matTexts = (cRec.mercancias || []).map(m => `${m.descripcionGenerica || ''} ${m.marca || ''} ${m.modelo || ''}`);
+            const matRes = _extraerTokensMaterial('', matTexts);
+            _mergeUniqueArray(e._hint.materialTokens, matRes.tokens);
+            if (e._hint.materialTokens.length > 0) e._hint.materialPreview = e._hint.materialTokens.slice(0, 4).join(' · ');
+            [cRec.emisor?.identificacion, cRec.destinatario?.identificacion].filter(Boolean).forEach(r => {
+              const up = String(r).trim().toUpperCase();
+              if (/^[A-ZÑ&]{3,4}\d{6}[A-Z0-9]{3}$/.test(up) && !GENERIC_RFCS.has(up) && !e._hint.rfcs.includes(up)) {
+                e._hint.rfcs.push(up);
+              }
+            });
+          }
           coveXmlList.push(cRec);
         });
         continue;
@@ -950,6 +1866,30 @@ async function inspeccionarArchivosExpedienteLocal(files) {
       const cfdiRes = parseCfdiToCoveRecord(txt);
       if (cfdiRes && cfdiRes.cove) {
         cfdiRes.cove._sourceLabel = `CFDI XML (${e.name})`;
+        cfdiRes.cove._sourceRelPath = e.relPath || e.name;
+        cfdiRes.cove._sourceName = e.name;
+        cfdiRes.cove._sourceSha256 = e.sha256 || '';
+        cfdiRes.cove._sourceZip = e.sourceZip || '';
+        cfdiRes.cove._pedimentoHint = e._hint?.pedimento || '';
+        if (cfdiRes.satCfdi) {
+          cfdiRes.satCfdi._sourceRelPath = e.relPath || e.name;
+          cfdiRes.satCfdi._sourceName = e.name;
+          cfdiRes.satCfdi._sourceSha256 = e.sha256 || '';
+          cfdiRes.satCfdi._sourceZip = e.sourceZip || '';
+          cfdiRes.satCfdi._pedimentoHint = e._hint?.pedimento || '';
+          meta.satCfdiList.push(cfdiRes.satCfdi);
+        }
+        if (e._hint) {
+          if (cfdiRes.cove.fechaExpedicion) {
+            _mergeUniqueArray(e._hint.dates, [cfdiRes.cove.fechaExpedicion]);
+            e._hint.primaryDate = cfdiRes.cove.fechaExpedicion;
+          }
+          if (cfdiRes.cove.emisor?.nombre) _mergeUniqueArray(e._hint.supplierTokens, _extraerTokensMaterial(cfdiRes.cove.emisor.nombre).tokens);
+          const matTexts = (cfdiRes.cove.mercancias || []).map(m => m.descripcionGenerica || '');
+          const matRes = _extraerTokensMaterial('', matTexts);
+          _mergeUniqueArray(e._hint.materialTokens, matRes.tokens);
+          if (e._hint.materialTokens.length > 0) e._hint.materialPreview = e._hint.materialTokens.slice(0, 4).join(' · ');
+        }
         cfdiList.push(cfdiRes);
         if (cfdiRes.satCfdi?.uuid) {
           meta.satCfdiByUuid[cfdiRes.satCfdi.uuid.toUpperCase()] = cfdiRes.satCfdi;
@@ -976,11 +1916,48 @@ async function inspeccionarArchivosExpedienteLocal(files) {
       lower.endsWith('.err') ||
       /\.\d{3}$/.test(lower) ||
       /^m\d+/.test(lower);
-    if (!isM3Candidate) continue;
-    const txt = await e.getText().catch(() => '');
+    if (!isM3Candidate || e._hint?.isCorrupt) continue;
+    const txt = e._cachedText !== undefined ? e._cachedText : await e.getText().catch(() => '');
     if (!txt) continue;
     const m3Info = extraerMetadatosDeTextoM3(txt);
     if (m3Info.esM3) {
+      const m3Dates = [];
+      if (m3Info.fecha506) m3Dates.push(m3Info.fecha506);
+      if (m3Info.fecha505) m3Dates.push(m3Info.fecha505);
+      (m3Info.facturas505 || []).forEach(f => { if (f.fecha) _mergeUniqueArray(m3Dates, [f.fecha]); });
+      const m3MatTexts = (m3Info.partidas551 || []).map(p => p.descripcion).filter(Boolean);
+      const m3Mat = _extraerTokensMaterial(m3MatTexts.join('\n'), m3MatTexts);
+      const m3Fracc = Array.from(new Set((m3Info.partidas551 || []).map(p => String(p.fraccion || '').replace(/\D/g, '')).filter(c => c.length >= 6)));
+      const m3InvRefs = Array.from(new Set((m3Info.facturas505 || []).map(f => String(f.folio || '').toUpperCase()).filter(Boolean)));
+      const m3Suppliers = Array.from(new Set((m3Info.facturas505 || []).flatMap(f => _extraerTokensMaterial(f.nombreExt || '').tokens)));
+
+      meta.m3List.push({
+        ...m3Info,
+        relPath: e.relPath || e.name,
+        name: e.name,
+        sha256: e.sha256 || '',
+        sourceZip: e.sourceZip || '',
+        dates: m3Dates,
+        materialTokens: m3Mat.tokens,
+        fracciones: m3Fracc,
+        invoiceRefs: m3InvRefs,
+        supplierTokens: m3Suppliers
+      });
+      if (e._hint) {
+        if (m3Info.pedimento) e._hint.pedimento = m3Info.pedimento;
+        if (m3Info.cvePedimento) e._hint.cvePedimento = m3Info.cvePedimento;
+        _mergeUniqueArray(e._hint.dates, m3Dates);
+        if (m3Dates[0]) e._hint.primaryDate = m3Dates[0];
+        _mergeUniqueArray(e._hint.materialTokens, m3Mat.tokens);
+        if (e._hint.materialTokens.length > 0) e._hint.materialPreview = e._hint.materialTokens.slice(0, 4).join(' · ');
+        _mergeUniqueArray(e._hint.fracciones, m3Fracc);
+        _mergeUniqueArray(e._hint.invoiceRefs, m3InvRefs);
+        _mergeUniqueArray(e._hint.supplierTokens, m3Suppliers);
+        if (m3Info.rfcMx && !GENERIC_RFCS.has(m3Info.rfcMx.toUpperCase()) && !e._hint.rfcs.includes(m3Info.rfcMx.toUpperCase())) {
+          e._hint.rfcs.push(m3Info.rfcMx.toUpperCase());
+        }
+        m3InvRefs.forEach(cf => _mergeUniqueArray(e._hint.coveFolios, [cf]));
+      }
       if (!mergedM3) {
         mergedM3 = m3Info;
       } else {
@@ -997,20 +1974,47 @@ async function inspeccionarArchivosExpedienteLocal(files) {
   }
   meta.m3 = mergedM3;
 
+  // Helper para asociar cada XML COVE/CFDI al archivo SAAI M3 de su mismo movimiento/carpeta
+  const _buscarM3ParaRecurso = (resObj) => {
+    if (meta.m3List.length === 0) return mergedM3;
+    if (meta.m3List.length === 1) return meta.m3List[0];
+    const ped = String(resObj?._pedimentoHint || '').trim();
+    if (ped) {
+      const byPed = meta.m3List.find(m => m.pedimento === ped);
+      if (byPed) return byPed;
+    }
+    const segs = _extraerSegmentosCarpetaSinNormativas(String(resObj?._sourceRelPath || '').replace(/::/g, '/'));
+    const topDir = String(segs[0] || '').toLowerCase();
+    if (topDir) {
+      const byDir = meta.m3List.find(m => {
+        const mSegs = _extraerSegmentosCarpetaSinNormativas(String(m.relPath || '').replace(/::/g, '/'));
+        return String(mSegs[0] || '').toLowerCase() === topDir;
+      });
+      if (byDir) return byDir;
+    }
+    const refKey = String(resObj?._coveFolio || resObj?.numeroFacturaOriginal || '').toUpperCase();
+    if (refKey) {
+      const byFolio = meta.m3List.find(m => (m.facturas505 || []).some(f => String(f.folio || '').toUpperCase() === refKey));
+      if (byFolio) return byFolio;
+    }
+    return mergedM3;
+  };
+
   // 3. Consolidar coveList completa del expediente
   if (coveXmlList.length > 0) {
     meta.sourceLabel = `XML COVE oficial (${coveXmlList.length})`;
     meta.coveList = coveXmlList.map((cRec, idx) => {
+      const m3Match = _buscarM3ParaRecurso(cRec);
       const key = String(cRec.numeroFacturaOriginal || '').toUpperCase();
       const matchedCfdi = cfdiList.find(
         x => String(x.satCfdi?.uuid || '').toUpperCase() === key || String(x.serieFolio || '').toUpperCase() === key
       );
       if (!cRec.tipoCambio) {
-        const tc = Number(matchedCfdi?.cove?.tipoCambio || mergedM3?.tipoCambio || 0);
+        const tc = Number(matchedCfdi?.cove?.tipoCambio || m3Match?.tipoCambio || 0);
         if (tc > 0) cRec.tipoCambio = tc;
       }
-      if (!cRec.fechaExpedicion && mergedM3) {
-        cRec.fechaExpedicion = mergedM3.fecha505 || mergedM3.fecha506 || '';
+      if (!cRec.fechaExpedicion && m3Match) {
+        cRec.fechaExpedicion = m3Match.fecha505 || m3Match.fecha506 || '';
       }
       const tcNum = Number(cRec.tipoCambio) || 0;
       (cRec.mercancias || []).forEach(m => {
@@ -1020,89 +2024,104 @@ async function inspeccionarArchivosExpedienteLocal(files) {
         }
       });
       cRec._satCfdi = matchedCfdi?.satCfdi || null;
-      cRec._coveFolio = mergedM3?.facturas505?.[idx]?.folio || '';
+      cRec._coveFolio = m3Match?.facturas505?.[idx]?.folio || m3Match?.facturas505?.[0]?.folio || '';
+      cRec._pedimentoHint = cRec._pedimentoHint || m3Match?.pedimento || '';
       return cRec;
     });
   } else if (cfdiList.length > 0) {
     meta.sourceLabel = `CFDI XML + SAAI M3 (${cfdiList.length})`;
-    const used505 = new Set();
+    const used505ByM3 = new Map();
     meta.coveList = cfdiList.map((cfdiRes, idx) => {
       const cRec = JSON.parse(JSON.stringify(cfdiRes.cove));
       cRec._satCfdi = cfdiRes.satCfdi || null;
-      if (mergedM3 && mergedM3.facturas505.length > 0) {
+      const m3Match = _buscarM3ParaRecurso(cRec);
+      if (m3Match && m3Match.facturas505.length > 0) {
+        const usedSet = used505ByM3.get(m3Match) || new Set();
+        used505ByM3.set(m3Match, usedSet);
         const totUsd = (cRec.mercancias || []).reduce((acc, m) => acc + (Number(m.valorDolares || m.valorTotal) || 0), 0);
-        const foundIdx = mergedM3.facturas505.findIndex(
-          (f, fIdx) => !used505.has(fIdx) && Math.abs((Number(f.valorDolares) || 0) - totUsd) < 0.05
+        const foundIdx = m3Match.facturas505.findIndex(
+          (f, fIdx) => !usedSet.has(fIdx) && Math.abs((Number(f.valorDolares) || 0) - totUsd) < 0.05
         );
-        const chosenIdx = foundIdx >= 0 ? foundIdx : (mergedM3.facturas505[idx] ? idx : 0);
-        used505.add(chosenIdx);
-        const facMatch = mergedM3.facturas505[chosenIdx];
-        _enriquecerCoveConM3(cRec, mergedM3, facMatch);
+        const chosenIdx = foundIdx >= 0 ? foundIdx : (m3Match.facturas505[idx] ? idx : 0);
+        usedSet.add(chosenIdx);
+        const facMatch = m3Match.facturas505[chosenIdx];
+        _enriquecerCoveConM3(cRec, m3Match, facMatch);
         cRec._coveFolio = facMatch?.folio || '';
+        cRec._pedimentoHint = cRec._pedimentoHint || m3Match.pedimento || '';
       }
       return cRec;
     });
-  } else if (mergedM3 && mergedM3.facturas505.length > 0) {
-    meta.sourceLabel = `SAAI M3 Reg. 505 (${mergedM3.facturas505.length})`;
-    meta.coveList = mergedM3.facturas505.map((fac, idx) => {
-      const blank = typeof _createBlankCoveRecord === 'function' ? _createBlankCoveRecord() : {
-        tipoOperacion: mergedM3.tipoOperacion || 'TOCE.IMP',
-        tipoFigura: mergedM3.tipoOperacion === 'TOCE.EXP' ? '4' : '1',
-        numeroFacturaOriginal: '',
-        fechaExpedicion: '',
-        tipoMoneda: '',
-        tipoCambio: '',
-        correoElectronico: '',
-        observaciones: '',
-        rfcConsulta: [],
-        patenteAduanal: [],
-        factura: { subdivision: '0', certificadoOrigen: '0', numeroExportadorAutorizado: '' },
-        emisor: { tipoIdentificador: '0', identificacion: '', nombre: '', apellidoPaterno: '', apellidoMaterno: '', domicilio: {} },
-        destinatario: { tipoIdentificador: '1', identificacion: '', nombre: '', apellidoPaterno: '', apellidoMaterno: '', domicilio: {} },
-        mercancias: []
-      };
-      blank.tipoOperacion = mergedM3.tipoOperacion || 'TOCE.IMP';
-      blank.tipoFigura = blank.tipoOperacion === 'TOCE.EXP' ? '4' : '1';
-      blank.numeroFacturaOriginal = fac.folio || (mergedM3.pedimento ? `PED-${mergedM3.pedimento}` : '');
-      blank.fechaExpedicion = fac.fecha || mergedM3.fecha506 || '';
-      blank.tipoMoneda = fac.moneda || 'USD';
-      blank.tipoCambio = mergedM3.tipoCambio > 0 ? mergedM3.tipoCambio : '';
-      blank.patenteAduanal = mergedM3.patente ? [mergedM3.patente] : [];
-      blank._coveFolio = fac.folio || '';
-      blank._sourceLabel = `SAAI M3 (${fac.folio || idx + 1})`;
-      _enriquecerCoveConM3(blank, mergedM3, fac);
+  } else if (meta.m3List.length > 0) {
+    const m3ConFacturas = meta.m3List.filter(m => (m.facturas505 || []).length > 0);
+    const totalFacs = m3ConFacturas.reduce((acc, m) => acc + m.facturas505.length, 0);
+    meta.sourceLabel = `SAAI M3 Reg. 505 (${totalFacs})`;
+    meta.coveList = [];
+    m3ConFacturas.forEach((m3Item) => {
+      m3Item.facturas505.forEach((fac, idx) => {
+        const blank = typeof _createBlankCoveRecord === 'function' ? _createBlankCoveRecord() : {
+          tipoOperacion: m3Item.tipoOperacion || 'TOCE.IMP',
+          tipoFigura: m3Item.tipoOperacion === 'TOCE.EXP' ? '4' : '1',
+          numeroFacturaOriginal: '',
+          fechaExpedicion: '',
+          tipoMoneda: '',
+          tipoCambio: '',
+          correoElectronico: '',
+          observaciones: '',
+          rfcConsulta: [],
+          patenteAduanal: [],
+          factura: { subdivision: '0', certificadoOrigen: '0', numeroExportadorAutorizado: '' },
+          emisor: { tipoIdentificador: '0', identificacion: '', nombre: '', apellidoPaterno: '', apellidoMaterno: '', domicilio: {} },
+          destinatario: { tipoIdentificador: '1', identificacion: '', nombre: '', apellidoPaterno: '', apellidoMaterno: '', domicilio: {} },
+          mercancias: []
+        };
+        blank.tipoOperacion = m3Item.tipoOperacion || 'TOCE.IMP';
+        blank.tipoFigura = blank.tipoOperacion === 'TOCE.EXP' ? '4' : '1';
+        blank.numeroFacturaOriginal = fac.folio || (m3Item.pedimento ? `PED-${m3Item.pedimento}` : '');
+        blank.fechaExpedicion = fac.fecha || m3Item.fecha506 || '';
+        blank.tipoMoneda = fac.moneda || 'USD';
+        blank.tipoCambio = m3Item.tipoCambio > 0 ? m3Item.tipoCambio : '';
+        blank.patenteAduanal = m3Item.patente ? [m3Item.patente] : [];
+        blank._coveFolio = fac.folio || '';
+        blank._sourceLabel = `SAAI M3 (${m3Item.pedimento || fac.folio || idx + 1})`;
+        blank._sourceRelPath = m3Item.relPath || m3Item.name || '';
+        blank._sourceName = m3Item.name || '';
+        blank._sourceSha256 = m3Item.sha256 || '';
+        blank._sourceZip = m3Item.sourceZip || '';
+        blank._pedimentoHint = m3Item.pedimento || '';
+        _enriquecerCoveConM3(blank, m3Item, fac);
 
-      if (mergedM3.facturas505.length === 1 && mergedM3.partidas551.length > 0) {
-        blank.mercancias = mergedM3.partidas551.map(pt => {
-          const mon = blank.tipoMoneda || 'USD';
-          const tc = Number(blank.tipoCambio) || 0;
-          const valTot = mon === 'MXN' ? pt.valorComercialMxn : pt.valorDolares;
-          const unit = pt.cantidad > 0 ? valTot / pt.cantidad : valTot;
-          return {
-            descripcionGenerica: pt.descripcion || `FRACCION ${pt.fraccion}`,
-            claveUnidadMedida: pt.unidad || '06',
-            tipoMoneda: mon,
-            cantidad: String(pt.cantidad || 1),
-            valorUnitario: Number(unit || 0).toFixed(6),
-            valorTotal: Number(valTot || 0).toFixed(6),
-            valorDolares: Number(pt.valorDolares || (tc > 0 ? valTot / tc : valTot)).toFixed(4),
+        if (m3Item.facturas505.length === 1 && m3Item.partidas551.length > 0) {
+          blank.mercancias = m3Item.partidas551.map(pt => {
+            const mon = blank.tipoMoneda || 'USD';
+            const tc = Number(blank.tipoCambio) || 0;
+            const valTot = mon === 'MXN' ? pt.valorComercialMxn : pt.valorDolares;
+            const unit = pt.cantidad > 0 ? valTot / pt.cantidad : valTot;
+            return {
+              descripcionGenerica: pt.descripcion || `FRACCION ${pt.fraccion}`,
+              claveUnidadMedida: pt.unidad || '06',
+              tipoMoneda: mon,
+              cantidad: String(pt.cantidad || 1),
+              valorUnitario: Number(unit || 0).toFixed(6),
+              valorTotal: Number(valTot || 0).toFixed(6),
+              valorDolares: Number(pt.valorDolares || (tc > 0 ? valTot / tc : valTot)).toFixed(4),
+              descripcionesEspecificas: []
+            };
+          });
+        } else if (fac.valorDolares > 0 || fac.valorMoneda > 0) {
+          const valTot = fac.valorMoneda || fac.valorDolares;
+          blank.mercancias = [{
+            descripcionGenerica: m3Item.partidas551[0]?.descripcion || `OPERACION ${m3Item.cvePedimento || 'ADUANAL'} (${fac.folio || ''})`.trim(),
+            claveUnidadMedida: m3Item.partidas551[0]?.unidad || '06',
+            tipoMoneda: blank.tipoMoneda || 'USD',
+            cantidad: '1',
+            valorUnitario: Number(valTot).toFixed(6),
+            valorTotal: Number(valTot).toFixed(6),
+            valorDolares: Number(fac.valorDolares || valTot).toFixed(4),
             descripcionesEspecificas: []
-          };
-        });
-      } else if (fac.valorDolares > 0 || fac.valorMoneda > 0) {
-        const valTot = fac.valorMoneda || fac.valorDolares;
-        blank.mercancias = [{
-          descripcionGenerica: mergedM3.partidas551[0]?.descripcion || `OPERACION ${mergedM3.cvePedimento || 'ADUANAL'} (${fac.folio || ''})`.trim(),
-          claveUnidadMedida: mergedM3.partidas551[0]?.unidad || '06',
-          tipoMoneda: blank.tipoMoneda || 'USD',
-          cantidad: '1',
-          valorUnitario: Number(valTot).toFixed(6),
-          valorTotal: Number(valTot).toFixed(6),
-          valorDolares: Number(fac.valorDolares || valTot).toFixed(4),
-          descripcionesEspecificas: []
-        }];
-      }
-      return blank;
+          }];
+        }
+        meta.coveList.push(blank);
+      });
     });
   }
 
@@ -1127,13 +2146,18 @@ async function inspeccionarArchivosExpedienteLocal(files) {
   // 5. PDFs (priorizando factura/COVE/pedimento) si sigue sin fecha
   if (!meta.fechaExpedicion) {
     const pdfEntries = entries
-      .filter(e => e.name.toLowerCase().endsWith('.pdf'))
+      .filter(e => e.name.toLowerCase().endsWith('.pdf') && !e._hint?.isCorrupt)
       .sort((a, b) => {
         const score = n => (/factura|invoice|cove|pedimento/i.test(n) ? 0 : 1);
         return score(a.name) - score(b.name);
       });
     for (const e of pdfEntries) {
-      const u8 = await e.getUint8().catch(() => null);
+      if (e._hint?.primaryDate) {
+        meta.fechaExpedicion = e._hint.primaryDate;
+        meta.fechaFuente = 'PDF del expediente';
+        break;
+      }
+      const u8 = e._cachedU8 || (await e.getUint8().catch(() => null));
       if (!u8) continue;
       const fPdf = extraerFechaDePdfBytes(u8);
       if (fPdf) {
@@ -1160,6 +2184,783 @@ async function inspeccionarArchivosExpedienteLocal(files) {
   BACKEND_STATE.fileEntries = entries;
   return meta;
 }
+
+const MOVEMENT_BADGE_PALETTES = ['sky', 'indigo', 'emerald', 'violet', 'amber', 'teal'];
+
+function _finalizarPerfilMovimiento(mv) {
+  const sortedDates = Array.from(mv.dates || []).filter(Boolean).sort();
+  mv.dateMin = sortedDates[0] || '';
+  mv.dateMax = sortedDates[sortedDates.length - 1] || '';
+  if (mv.dateMin && mv.dateMax && mv.dateMin !== mv.dateMax) {
+    mv.dateLabel = `${mv.dateMin} a ${mv.dateMax}`;
+  } else {
+    mv.dateLabel = mv.dateMin || '';
+  }
+
+  const counts = mv.materialCounts || new Map();
+  const topMat = Array.from(counts.entries())
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(e => e[0]);
+  mv.materialTokens = new Set(topMat.slice(0, 30));
+  mv.materialSummary = topMat.slice(0, 4).join(' · ');
+  return mv;
+}
+
+function analizarMovimientosYAnomalias(data, options = {}) {
+  const graph = data || BACKEND_STATE.currentGraph;
+  if (!graph) return null;
+
+  const storeInState = options.storeInState !== false;
+  const estructura = Array.isArray(graph.estructura_ordenada) ? graph.estructura_ordenada : [];
+  const nodes = Array.isArray(graph.nodes) ? graph.nodes : [];
+  const meta = BACKEND_STATE.expedienteMeta || {};
+  const fileHints = meta.fileHints || {};
+  const fileHintsBySha256 = meta.fileHintsBySha256 || {};
+  const m3List = Array.isArray(meta.m3List) ? meta.m3List : [];
+  const zeroFiles = storeInState ? (BACKEND_STATE.localZeroByteFiles || []) : [];
+  const overrides = storeInState ? (BACKEND_STATE.manualMovementOverrides || {}) : {};
+  const idObj = graph.identidad || {};
+  const calc = graph.calculo_aduanal || null;
+  const dbId = graph.expediente_db_id || graph.batchId || 'EXP';
+
+  const findHintForDoc = (doc) => {
+    const sha = String(doc?.sha256 || '').trim().toLowerCase();
+    if (sha && fileHintsBySha256[sha]) return fileHintsBySha256[sha];
+    const p1 = _normPathLower(doc?.ruta_interna_origen);
+    const p2 = _normPathLower(doc?.archivo_original);
+    const b1 = _basenameLower(doc?.archivo_original);
+    if (p1 && fileHints[p1]) return fileHints[p1];
+    if (p1) {
+      const suffixMatch = Object.keys(fileHints).find(k => k.endsWith('/' + p1) || k.endsWith('::' + p1));
+      if (suffixMatch) return fileHints[suffixMatch];
+    }
+    return (p2 && fileHints[p2]) || (b1 && fileHints[b1]) || null;
+  };
+
+  const findNodeForDoc = (doc, idx) => {
+    const direct = nodes[doc?.index];
+    if (direct && (!doc?.archivo_original || !direct.lineage?.archivoOrigen || _basenameLower(direct.lineage.archivoOrigen) === _basenameLower(doc.archivo_original))) {
+      return direct;
+    }
+    const targetBase = _basenameLower(doc?.archivo_original);
+    return nodes.find(n => targetBase && _basenameLower(n?.lineage?.archivoOrigen) === targetBase) || nodes[idx] || null;
+  };
+
+  const rawDirsPerDoc = estructura.map((doc) => {
+    const hint = findHintForDoc(doc);
+    if (hint && Array.isArray(hint.dirSegments) && hint.dirSegments.length > 0) {
+      return [...hint.dirSegments];
+    }
+    return _extraerSegmentosCarpetaSinNormativas(doc.ruta_interna_origen || doc.archivo_original);
+  });
+
+  const nonEmptyDirs = rawDirsPerDoc.filter(d => d.length > 0);
+  const firstSegments = new Set(nonEmptyDirs.map(d => d[0]));
+  const hasDeeperChildren = nonEmptyDirs.some(d => d.length > 1);
+  const strippedDirsPerDoc = rawDirsPerDoc.map(d => (firstSegments.size === 1 && hasDeeperChildren && d.length > 1 ? d.slice(1) : d));
+
+  const createEmptyMovProfile = (base) => ({
+    pedimento: '',
+    cvePedimento: '',
+    rfc: '',
+    patente: '',
+    aduana: '',
+    sourceFolder: '',
+    sourceZip: '',
+    coveFolios: new Set(),
+    invoiceRefs: new Set(),
+    fracciones: new Set(),
+    supplierTokens: new Set(),
+    dates: new Set(),
+    materialCounts: new Map(),
+    materialTokens: new Set(),
+    materialSummary: '',
+    dateMin: '',
+    dateMax: '',
+    dateLabel: '',
+    docIndices: [],
+    ...base
+  });
+
+  const mergeHintIntoMovProfile = (mv, extra = {}) => {
+    (extra.dates || []).forEach(d => { if (d) mv.dates.add(d); });
+    (extra.materialTokens || []).forEach(tok => {
+      mv.materialCounts.set(tok, (mv.materialCounts.get(tok) || 0) + 1);
+    });
+    (extra.fracciones || []).forEach(fr => mv.fracciones.add(fr));
+    (extra.invoiceRefs || []).forEach(ir => mv.invoiceRefs.add(String(ir).toUpperCase()));
+    (extra.coveFolios || []).forEach(cf => mv.coveFolios.add(String(cf).toUpperCase()));
+    (extra.supplierTokens || []).forEach(st => mv.supplierTokens.add(st));
+  };
+
+  const pedInfoMap = new Map();
+  const upsertPedInfo = (ped, extra = {}) => {
+    const cleanPed = String(ped || '').trim();
+    if (!/^\d{7}$/.test(cleanPed)) return;
+    const prev = pedInfoMap.get(cleanPed) || createEmptyMovProfile({ pedimento: cleanPed, sourceFolders: new Set(), sourceZips: new Set() });
+    if (!prev.cvePedimento && extra.cvePedimento && extra.cvePedimento !== 'DESC') prev.cvePedimento = extra.cvePedimento;
+    if (!prev.rfc && extra.rfc && !GENERIC_RFCS.has(String(extra.rfc).toUpperCase())) prev.rfc = String(extra.rfc).toUpperCase();
+    if (!prev.patente && extra.patente && extra.patente !== 'DESC') prev.patente = extra.patente;
+    if (!prev.aduana && extra.aduana && extra.aduana !== 'DESC') prev.aduana = extra.aduana;
+    if (extra.sourceFolder) prev.sourceFolders.add(extra.sourceFolder);
+    if (extra.sourceZip) prev.sourceZips.add(extra.sourceZip);
+    mergeHintIntoMovProfile(prev, extra);
+    pedInfoMap.set(cleanPed, prev);
+  };
+
+  m3List.forEach(m => {
+    const segs = _extraerSegmentosCarpetaSinNormativas(m.relPath);
+    const folder = firstSegments.size === 1 && hasDeeperChildren && segs.length > 1 ? segs[1] : segs[0] || '';
+    upsertPedInfo(m.pedimento, {
+      cvePedimento: m.cvePedimento,
+      rfc: m.rfcMx,
+      patente: m.patente,
+      aduana: m.aduana,
+      sourceFolder: folder,
+      sourceZip: m.sourceZip,
+      dates: m.dates || [],
+      materialTokens: m.materialTokens || [],
+      fracciones: m.fracciones || [],
+      invoiceRefs: m.invoiceRefs || [],
+      supplierTokens: m.supplierTokens || [],
+      coveFolios: (m.facturas505 || []).map(f => f.folio).filter(Boolean)
+    });
+  });
+
+  estructura.forEach((doc, idx) => {
+    const hint = findHintForDoc(doc);
+    const node = findNodeForDoc(doc, idx);
+    const folder = strippedDirsPerDoc[idx]?.[0] || '';
+    const pedCand = hint?.pedimento || (node?.attributes?.pedimento && /^\d{7}$/.test(String(node.attributes.pedimento).trim()) ? String(node.attributes.pedimento).trim() : '');
+    if (pedCand) {
+      upsertPedInfo(pedCand, {
+        cvePedimento: hint?.cvePedimento || node?.attributes?.cve_pedimento || '',
+        rfc: hint?.rfcs?.[0] || node?.attributes?.rfc || '',
+        sourceFolder: folder,
+        sourceZip: hint?.sourceZip || '',
+        dates: hint?.dates || [],
+        materialTokens: hint?.materialTokens || [],
+        fracciones: hint?.fracciones || [],
+        invoiceRefs: hint?.invoiceRefs || [],
+        supplierTokens: hint?.supplierTokens || [],
+        coveFolios: hint?.coveFolios || []
+      });
+    } else if (node?.folio) {
+      const mFolio = String(node.folio).match(/\b(\d{7})\b/);
+      if (mFolio && /PED|M3|SAAI/i.test(String(node.type || node.folio))) {
+        upsertPedInfo(mFolio[1], {
+          sourceFolder: folder,
+          sourceZip: hint?.sourceZip || '',
+          dates: hint?.dates || [],
+          materialTokens: hint?.materialTokens || [],
+          fracciones: hint?.fracciones || [],
+          invoiceRefs: hint?.invoiceRefs || []
+        });
+      }
+    }
+  });
+
+  if (idObj.numero_pedimento && /^\d{7}$/.test(String(idObj.numero_pedimento).trim())) {
+    upsertPedInfo(idObj.numero_pedimento, {
+      cvePedimento: idObj.cve_pedimento || calc?.cvePedimento || '',
+      rfc: idObj.rfc || '',
+      patente: idObj.patente || '',
+      aduana: idObj.aduana || ''
+    });
+  }
+
+  const distinctTopFolders = Array.from(new Set(strippedDirsPerDoc.map(d => d[0]).filter(Boolean)));
+  const distinctSourceZips = Array.from(new Set([
+    ...(meta.sourceZips || []),
+    ...Object.values(fileHints).map(h => h.sourceZip).filter(Boolean)
+  ]));
+
+  const movements = [];
+  if (pedInfoMap.size >= 2) {
+    let i = 0;
+    for (const info of pedInfoMap.values()) {
+      i += 1;
+      const numPad = String(i).padStart(2, '0');
+      const cveSuffix = info.cvePedimento ? `_${_limpiarTokenCarpetaMovimiento(info.cvePedimento, '')}` : '';
+      movements.push(createEmptyMovProfile({
+        ...info,
+        id: `MOV_${i}`,
+        shortLabel: `MOV ${numPad}`,
+        folderName: `MOV_${numPad}_PED_${info.pedimento}${cveSuffix}`,
+        title: `Movimiento ${numPad} · Pedimento ${info.pedimento}${info.cvePedimento ? ' (' + info.cvePedimento + ')' : ''}`,
+        sourceFolder: Array.from(info.sourceFolders)[0] || '',
+        sourceZip: Array.from(info.sourceZips)[0] || '',
+        color: MOVEMENT_BADGE_PALETTES[(i - 1) % MOVEMENT_BADGE_PALETTES.length]
+      }));
+    }
+  } else if (distinctTopFolders.length >= 2) {
+    const singlePedInfo = pedInfoMap.size === 1 ? Array.from(pedInfoMap.values())[0] : null;
+    distinctTopFolders.forEach((folder, idx) => {
+      const i = idx + 1;
+      const numPad = String(i).padStart(2, '0');
+      const folderToken = _limpiarTokenCarpetaMovimiento(folder, `OP_${numPad}`);
+      const mv = createEmptyMovProfile({
+        id: `MOV_${i}`,
+        shortLabel: `MOV ${numPad}`,
+        folderName: `MOV_${numPad}_${folderToken}`,
+        title: `Movimiento ${numPad} · Carpeta ${folder}`,
+        pedimento: singlePedInfo?.pedimento || (idObj.numero_pedimento !== 'SIN_PEDIMENTO' ? idObj.numero_pedimento : ''),
+        cvePedimento: singlePedInfo?.cvePedimento || (idObj.cve_pedimento !== 'DESC' ? idObj.cve_pedimento : ''),
+        rfc: singlePedInfo?.rfc || (idObj.rfc !== 'SIN_RFC' ? idObj.rfc : ''),
+        patente: singlePedInfo?.patente || '',
+        aduana: singlePedInfo?.aduana || '',
+        sourceFolder: folder,
+        color: MOVEMENT_BADGE_PALETTES[idx % MOVEMENT_BADGE_PALETTES.length]
+      });
+      estructura.forEach((doc, dIdx) => {
+        if ((strippedDirsPerDoc[dIdx]?.[0] || '') === folder) {
+          const h = findHintForDoc(doc);
+          if (h && !h.isCorrupt && !h.isForeignExtension && !h.isUnrelatedXml) mergeHintIntoMovProfile(mv, h);
+        }
+      });
+      movements.push(mv);
+    });
+  } else if (distinctSourceZips.length >= 2) {
+    const singlePedInfo = pedInfoMap.size === 1 ? Array.from(pedInfoMap.values())[0] : null;
+    distinctSourceZips.forEach((zName, idx) => {
+      const i = idx + 1;
+      const numPad = String(i).padStart(2, '0');
+      const zipStem = zName.replace(/\.zip$/i, '');
+      const zipToken = _limpiarTokenCarpetaMovimiento(zipStem, `LOTE_${numPad}`);
+      const mv = createEmptyMovProfile({
+        id: `MOV_${i}`,
+        shortLabel: `MOV ${numPad}`,
+        folderName: `MOV_${numPad}_${zipToken}`,
+        title: `Movimiento ${numPad} · Paquete ${zName}`,
+        pedimento: singlePedInfo?.pedimento || '',
+        cvePedimento: singlePedInfo?.cvePedimento || '',
+        rfc: singlePedInfo?.rfc || '',
+        patente: singlePedInfo?.patente || '',
+        aduana: singlePedInfo?.aduana || '',
+        sourceZip: zName,
+        color: MOVEMENT_BADGE_PALETTES[idx % MOVEMENT_BADGE_PALETTES.length]
+      });
+      estructura.forEach((doc) => {
+        const h = findHintForDoc(doc);
+        if (h && h.sourceZip === zName && !h.isCorrupt && !h.isForeignExtension && !h.isUnrelatedXml) {
+          mergeHintIntoMovProfile(mv, h);
+        }
+      });
+      movements.push(mv);
+    });
+  } else {
+    const clusterCandidates = [];
+    estructura.forEach((doc, idx) => {
+      const h = findHintForDoc(doc);
+      if (!h || h.isCorrupt || h.isForeignExtension || h.isUnrelatedXml) return;
+      if (!h.primaryDate || (h.materialTokens || []).length === 0) return;
+      clusterCandidates.push({ idx, h });
+    });
+    clusterCandidates.sort((a, b) => a.h.primaryDate.localeCompare(b.h.primaryDate));
+
+    const clusters = [];
+    clusterCandidates.forEach(item => {
+      const matchCluster = clusters.find(cl => {
+        const shareMat = item.h.materialTokens.some(t => cl.matSet.has(t));
+        const shareHs = (item.h.fracciones || []).some(f => cl.hsSet.has(f));
+        const shareInv = (item.h.invoiceRefs || []).some(r => cl.invSet.has(r));
+        const nearDate = cl.dates.some(d => _diasEntreFechasIso(item.h.primaryDate, d) <= 30);
+        return nearDate || shareHs || shareInv || (shareMat && cl.dates.some(d => _diasEntreFechasIso(item.h.primaryDate, d) <= 90));
+      });
+      if (matchCluster) {
+        matchCluster.items.push(item);
+        matchCluster.dates.push(item.h.primaryDate);
+        item.h.materialTokens.forEach(t => matchCluster.matSet.add(t));
+        (item.h.fracciones || []).forEach(f => matchCluster.hsSet.add(f));
+        (item.h.invoiceRefs || []).forEach(r => matchCluster.invSet.add(r));
+      } else {
+        clusters.push({
+          items: [item],
+          dates: [item.h.primaryDate],
+          matSet: new Set(item.h.materialTokens),
+          hsSet: new Set(item.h.fracciones || []),
+          invSet: new Set(item.h.invoiceRefs || [])
+        });
+      }
+    });
+
+    let validClusters = false;
+    if (clusters.length >= 2) {
+      validClusters = true;
+      for (let a = 0; a < clusters.length && validClusters; a++) {
+        for (let b = a + 1; b < clusters.length; b++) {
+          const shareAnyMat = Array.from(clusters[a].matSet).some(t => clusters[b].matSet.has(t));
+          const minGap = Math.min(...clusters[a].dates.flatMap(da => clusters[b].dates.map(db => _diasEntreFechasIso(da, db))));
+          if (shareAnyMat || minGap < 35) {
+            validClusters = false;
+            break;
+          }
+        }
+      }
+    }
+
+    if (validClusters) {
+      const singlePedInfo = pedInfoMap.size === 1 ? Array.from(pedInfoMap.values())[0] : null;
+      clusters.forEach((cl, idx) => {
+        const i = idx + 1;
+        const numPad = String(i).padStart(2, '0');
+        const minDate = [...cl.dates].sort()[0] || '';
+        const dateTag = minDate ? minDate.slice(0, 7).replace('-', '_') : `C${numPad}`;
+        const topMatTok = _limpiarTokenCarpetaMovimiento(Array.from(cl.matSet)[0] || '', 'LOTE');
+        const mv = createEmptyMovProfile({
+          id: `MOV_${i}`,
+          shortLabel: `MOV ${numPad}`,
+          folderName: `MOV_${numPad}_${dateTag}_${topMatTok}`,
+          title: `Movimiento ${numPad} · ${minDate || 'Fecha'} · ${topMatTok}`,
+          pedimento: singlePedInfo?.pedimento || '',
+          cvePedimento: singlePedInfo?.cvePedimento || '',
+          rfc: singlePedInfo?.rfc || (idObj.rfc !== 'SIN_RFC' ? idObj.rfc : ''),
+          patente: singlePedInfo?.patente || '',
+          aduana: singlePedInfo?.aduana || '',
+          color: MOVEMENT_BADGE_PALETTES[idx % MOVEMENT_BADGE_PALETTES.length]
+        });
+        cl.items.forEach(it => mergeHintIntoMovProfile(mv, it.h));
+        movements.push(mv);
+      });
+    } else {
+      const singlePedInfo = pedInfoMap.size === 1 ? Array.from(pedInfoMap.values())[0] : null;
+      const ped = singlePedInfo?.pedimento || (idObj.numero_pedimento && idObj.numero_pedimento !== 'SIN_PEDIMENTO' ? idObj.numero_pedimento : '');
+      const cve = singlePedInfo?.cvePedimento || (idObj.cve_pedimento && idObj.cve_pedimento !== 'DESC' ? idObj.cve_pedimento : calc?.cvePedimento || '');
+      const rfc = singlePedInfo?.rfc || (idObj.rfc && idObj.rfc !== 'SIN_RFC' ? idObj.rfc : '');
+      const cveSuffix = cve ? `_${_limpiarTokenCarpetaMovimiento(cve, '')}` : '';
+      const folderName = ped ? `MOV_01_PED_${_limpiarTokenCarpetaMovimiento(ped, 'EXP')}${cveSuffix}` : `MOV_01_EXPEDIENTE_${_limpiarTokenCarpetaMovimiento(String(dbId), 'ACTUAL')}`;
+      const mv = createEmptyMovProfile({
+        ...(singlePedInfo || {}),
+        id: 'MOV_1',
+        shortLabel: 'MOV 01',
+        folderName,
+        title: ped ? `Movimiento 01 · Pedimento ${ped}${cve ? ' (' + cve + ')' : ''}` : `Movimiento 01 · Expediente #${dbId}`,
+        pedimento: ped,
+        cvePedimento: cve,
+        rfc,
+        patente: singlePedInfo?.patente || (idObj.patente !== 'DESC' ? idObj.patente : ''),
+        aduana: singlePedInfo?.aduana || (idObj.aduana !== 'DESC' ? idObj.aduana : ''),
+        sourceFolder: distinctTopFolders[0] || '',
+        sourceZip: distinctSourceZips[0] || '',
+        color: 'sky'
+      });
+      estructura.forEach(doc => {
+        const h = findHintForDoc(doc);
+        if (h && !h.isCorrupt && !h.isForeignExtension && !h.isUnrelatedXml) mergeHintIntoMovProfile(mv, h);
+      });
+      movements.push(mv);
+    }
+  }
+
+  (meta.coveList || []).forEach(cRec => {
+    const folio = String(cRec._coveFolio || cRec.numeroFacturaOriginal || '').toUpperCase();
+    const rEmisor = String(cRec.emisor?.identificacion || '').toUpperCase();
+    const rDest = String(cRec.destinatario?.identificacion || '').toUpperCase();
+    const cMat = _extraerTokensMaterial('', (cRec.mercancias || []).map(m => `${m.descripcionGenerica || ''} ${m.marca || ''}`));
+    movements.forEach(mv => {
+      if ((mv.rfc && (mv.rfc === rEmisor || mv.rfc === rDest)) || (folio && mv.invoiceRefs.has(folio)) || movements.length === 1) {
+        if (folio) mv.coveFolios.add(folio);
+        if (cRec.fechaExpedicion) mv.dates.add(cRec.fechaExpedicion);
+        cMat.tokens.forEach(t => mv.materialCounts.set(t, (mv.materialCounts.get(t) || 0) + 1));
+      }
+    });
+  });
+
+  movements.forEach(_finalizarPerfilMovimiento);
+
+  const knownMovementRfcs = new Set(
+    movements.map(m => String(m.rfc || '').toUpperCase()).filter(r => r && !GENERIC_RFCS.has(r))
+  );
+
+  const scoreDocAgainstMovement = (doc, hint, nodeMatch, docFolder, mv) => {
+    let score = 0;
+    const signals = [];
+    let hasExactAnchor = false;
+    let sharedMat = [];
+    let minDayDiff = Infinity;
+
+    const docPed = hint?.pedimento || (nodeMatch?.attributes?.pedimento ? String(nodeMatch.attributes.pedimento).trim() : '');
+    if (docPed && mv.pedimento && docPed === mv.pedimento) {
+      score += 100;
+      hasExactAnchor = true;
+      signals.push(`Ped. ${mv.pedimento}`);
+    }
+
+    const docRefs = new Set([
+      ...(hint?.coveFolios || []).map(x => String(x).toUpperCase()),
+      ...(hint?.invoiceRefs || []).map(x => String(x).toUpperCase())
+    ]);
+    const matchedRefs = Array.from(docRefs).filter(r => mv.coveFolios.has(r) || mv.invoiceRefs.has(r));
+    if (matchedRefs.length > 0) {
+      score += 85;
+      hasExactAnchor = true;
+      signals.push(`Ref. ${matchedRefs[0]}`);
+    }
+
+    const matchedHs = (hint?.fracciones || []).filter(f => mv.fracciones.has(f));
+    if (matchedHs.length > 0) {
+      score += 60;
+      hasExactAnchor = true;
+      signals.push(`Fracc. ${matchedHs[0]}`);
+    }
+
+    if (docFolder && mv.sourceFolder && docFolder === mv.sourceFolder) {
+      score += 45;
+      signals.push(`Carpeta ${docFolder}`);
+    }
+    if (hint?.sourceZip && mv.sourceZip && hint.sourceZip === mv.sourceZip) {
+      score += 40;
+      signals.push(`ZIP ${hint.sourceZip}`);
+    }
+
+    if (hint?.materialTokens?.length > 0 && mv.materialTokens?.size > 0) {
+      sharedMat = hint.materialTokens.filter(t => mv.materialTokens.has(t));
+      if (sharedMat.length > 0) {
+        score += Math.min(54, sharedMat.length * 18);
+        signals.push(`Material: ${sharedMat.slice(0, 3).join(', ')}`);
+      }
+    }
+
+    if (hint?.supplierTokens?.length > 0 && mv.supplierTokens?.size > 0) {
+      const sharedSup = hint.supplierTokens.filter(t => mv.supplierTokens.has(t));
+      if (sharedSup.length > 0) {
+        score += 20;
+        signals.push(`Proveedor: ${sharedSup[0]}`);
+      }
+    }
+
+    const docDates = hint?.dates || [];
+    const mvDates = Array.from(mv.dates || []);
+    if (docDates.length > 0 && mvDates.length > 0) {
+      for (const dd of docDates) {
+        for (const md of mvDates) {
+          const diff = _diasEntreFechasIso(dd, md);
+          if (diff < minDayDiff) minDayDiff = diff;
+        }
+      }
+      const refDate = hint?.primaryDate || docDates[0];
+      if (minDayDiff <= 7) {
+        score += 35;
+        signals.push(`Fecha ${refDate} (±${minDayDiff}d)`);
+      } else if (minDayDiff <= 21) {
+        score += 22;
+        signals.push(`Fecha ${refDate} (±${minDayDiff}d)`);
+      } else if (minDayDiff <= 45) {
+        score += 10;
+        signals.push(`Fecha ${refDate} (±${minDayDiff}d)`);
+      } else if (minDayDiff > 90 && !hasExactAnchor) {
+        score -= 35;
+      }
+    }
+
+    if (hint?.rfcs?.length > 0 && mv.rfc && hint.rfcs.includes(mv.rfc)) {
+      const matchingRfcMovs = movements.filter(m2 => m2.rfc && hint.rfcs.includes(m2.rfc));
+      if (matchingRfcMovs.length === 1) {
+        score += 20;
+        signals.push(`RFC único ${mv.rfc}`);
+      }
+    }
+
+    return { score, signals, hasExactAnchor, sharedMat, minDayDiff };
+  };
+
+  // 3. Evaluar cada documento (pertenencia + fechas/material + errores en rojo + asignación)
+  const docMetaByIndex = {};
+  const docMetaList = [];
+  const badDocs = [];
+
+  estructura.forEach((doc, idx) => {
+    const docKey = `${doc.index ?? idx}::${doc.archivo_original || doc.nombre_estandarizado || ''}`;
+    const hint = findHintForDoc(doc);
+    const nodeMatch = findNodeForDoc(doc, idx);
+    const docFolder = strippedDirsPerDoc[idx]?.[0] || '';
+    const docExt = _obtenerExtensionLower(doc.archivo_original) || String(doc.extension || '').toLowerCase();
+    const reasons = [];
+
+    if (hint?.isCorrupt || Number(doc.peso_kb || 0) <= 0) {
+      reasons.push({
+        code: 'ARCHIVO_DANADO',
+        text: hint?.corruptReason || 'Archivo vacío (0 KB) o estructura dañada'
+      });
+    }
+    if (hint?.isForeignExtension || (docExt && !_esExtensionAduanalValida(docExt))) {
+      reasons.push({
+        code: 'NO_PERTENECE',
+        text: `Formato no aduanal o archivo ajeno al expediente (${docExt || 'sin extensión'})`
+      });
+    }
+    if (hint?.isUnrelatedXml) {
+      reasons.push({
+        code: 'NO_PERTENECE',
+        text: 'XML sin nodos fiscales/VUCEM (no corresponde a CFDI, COVE ni eDocument)'
+      });
+    }
+    const confPct = Number(doc.confianza_pct ?? 100);
+    if (confPct < 55 || /^(DESCONOCIDO|NO_CLASIFICADO|OTRO|AJENO)$/i.test(String(doc.clase_documento || ''))) {
+      reasons.push({
+        code: 'NO_PERTENECE',
+        text: `Contenido no clasificado como documento aduanal válido (${confPct.toFixed(1)}% confianza ML)`
+      });
+    }
+
+    const isCuentaGastos =
+      doc.clase_documento === 'CUENTA_GASTOS_ADUANAL_PDF' ||
+      String(doc.archivo_original || '').toUpperCase().includes('-CG-');
+    if (!isCuentaGastos && knownMovementRfcs.size > 0 && hint?.rfcs?.length > 0) {
+      const hasMatchingRfc = hint.rfcs.some(r => knownMovementRfcs.has(String(r).toUpperCase()));
+      if (!hasMatchingRfc) {
+        reasons.push({
+          code: 'NO_PERTENECE',
+          text: `RFC detectado (${hint.rfcs[0]}) no pertenece a los importadores/exportadores del expediente`
+        });
+      }
+    }
+
+    if (nodeMatch && nodeMatch.status === 'danger' && nodeMatch.format !== 'FALTANTE') {
+      const alertMsg = nodeMatch.audit?.alertas?.[0]?.titulo || nodeMatch.audit?.alertas?.[0]?.descripcion || 'Error crítico de validación Anexo 22';
+      reasons.push({
+        code: 'ALERTA_CRITICA',
+        text: alertMsg
+      });
+    }
+
+    const evals = movements.map(mv => ({
+      mv,
+      ...scoreDocAgainstMovement(doc, hint, nodeMatch, docFolder, mv)
+    }));
+    const sortedEvals = [...evals].sort((a, b) => b.score - a.score);
+    const bestEval = sortedEvals[0] || null;
+    const secondEval = sortedEvals[1] || null;
+    const bestMinDayDiff = evals.reduce((min, ev) => Math.min(min, ev.minDayDiff), Infinity);
+    const anyExactAnchor = evals.some(ev => ev.hasExactAnchor);
+    const maxMatOverlap = evals.reduce((mx, ev) => Math.max(mx, ev.sharedMat.length), 0);
+    const anyMovHasDates = movements.some(mv => mv.dates.size > 0);
+    const anyMovHasMaterial = movements.some(mv => mv.materialTokens.size > 0);
+    const docDateStr = hint?.primaryDate || (hint?.dates?.[0] || '');
+    const docMatPreview = hint?.materialPreview || '';
+    const isMerchandiseDoc = /(FACTURA|CFDI|COVE|PACKING|TRANSPORTE|CERTIFICADO|MANIFESTACION|HOJA_CALCULO)/i.test(String(doc.clase_documento || '')) || Boolean(hint?.contentFolderHint);
+
+    if (reasons.length === 0 && !anyExactAnchor && maxMatOverlap === 0) {
+      if (docDateStr && anyMovHasDates && bestMinDayDiff !== Infinity && bestMinDayDiff > 90) {
+        reasons.push({
+          code: 'NO_PERTENECE',
+          text: `Fecha detectada (${docDateStr}) fuera de rango (${bestMinDayDiff} días de diferencia) y sin coincidencia de material${docMatPreview ? ' (' + docMatPreview + ')' : ''}`
+        });
+      } else if (
+        isMerchandiseDoc &&
+        (hint?.materialTokens?.length || 0) >= 3 &&
+        anyMovHasMaterial &&
+        docDateStr &&
+        bestMinDayDiff !== Infinity &&
+        bestMinDayDiff > 30
+      ) {
+        reasons.push({
+          code: 'NO_PERTENECE',
+          text: `Material (${docMatPreview}) y fecha (${docDateStr}) no coinciden con los movimientos del lote`
+        });
+      }
+    }
+
+    const overrideId = overrides[docKey];
+    let assignedMov = null;
+    let isBad = false;
+    let badgeLabel = '';
+    let matchSignals = bestEval?.signals ? [...bestEval.signals] : [];
+
+    if (overrideId === 'ANOMALIES') {
+      isBad = true;
+      badgeLabel = 'NO PERTENECE';
+      if (reasons.length === 0) {
+        reasons.push({ code: 'NO_PERTENECE', text: 'Marcado manualmente como documento ajeno o con error' });
+      }
+    } else if (overrideId && movements.some(mv => mv.id === overrideId)) {
+      assignedMov = movements.find(mv => mv.id === overrideId);
+      isBad = false;
+      matchSignals = [`Asignación manual a ${assignedMov.shortLabel}`];
+    } else if (reasons.length > 0) {
+      isBad = true;
+    } else if (movements.length === 1) {
+      assignedMov = movements[0];
+      if (matchSignals.length === 0) matchSignals = ['Expediente único'];
+    } else if (bestEval && bestEval.score >= 20 && (!secondEval || bestEval.score > secondEval.score)) {
+      assignedMov = bestEval.mv;
+    } else if (bestEval && bestEval.score > 0 && secondEval && bestEval.score === secondEval.score && (hint?.pedimento || bestEval.hasExactAnchor)) {
+      assignedMov = bestEval.mv;
+    } else {
+      isBad = true;
+      const detailParts = [];
+      if (docDateStr) detailParts.push(`fecha ${docDateStr}`);
+      if (docMatPreview) detailParts.push(`material ${docMatPreview}`);
+      reasons.push({
+        code: 'NO_PERTENECE',
+        text: `Sin vínculo claro con ninguno de los ${movements.length} movimientos${detailParts.length ? ' (' + detailParts.join(' · ') + ')' : ''}; revísalo o asígnalo manualmente`
+      });
+    }
+
+    if (isBad && !badgeLabel) {
+      const codes = reasons.map(r => r.code);
+      if (codes.includes('ARCHIVO_DANADO')) badgeLabel = 'ARCHIVO DAÑADO';
+      else if (codes.includes('ALERTA_CRITICA')) badgeLabel = 'ERROR CRÍTICO';
+      else badgeLabel = 'NO PERTENECE';
+    }
+
+    let effectiveCarpetaNormativa = doc.carpeta_normativa;
+    let folderAdjustedNote = '';
+    if (!isBad && hint?.contentFolderHint && hint.contentFolderHint !== doc.carpeta_normativa) {
+      if (confPct < 78 || !doc.carpeta_normativa) {
+        effectiveCarpetaNormativa = hint.contentFolderHint;
+        folderAdjustedNote = `Carpeta verificada por contenido (${hint.contentFolderHint})`;
+      }
+    }
+    if (folderAdjustedNote) matchSignals.push(folderAdjustedNote);
+
+    const movementId = isBad ? 'ANOMALIES' : assignedMov.id;
+    const movementLabel = isBad ? 'En rojo / No pertenece' : assignedMov.shortLabel;
+    const movementColor = isBad ? 'rose' : assignedMov.color;
+    const zipPathByMovement = isBad
+      ? `99_DOCUMENTOS_CON_ERROR_O_NO_PERTENECEN/${doc.archivo_original || doc.nombre_estandarizado}`
+      : `${assignedMov.folderName}/${effectiveCarpetaNormativa}/${doc.nombre_estandarizado}`;
+
+    if (!isBad && assignedMov) {
+      assignedMov.docIndices.push(idx);
+      if (hint) mergeHintIntoMovProfile(assignedMov, hint);
+    }
+
+    const matchSummary = isBad
+      ? (reasons[0]?.text || 'No pertenece')
+      : (matchSignals.length > 0 ? matchSignals.join(' · ') : assignedMov.title);
+
+    const metaItem = {
+      docKey,
+      docIndex: idx,
+      archivo_original: doc.archivo_original,
+      ruta_interna_origen: doc.ruta_interna_origen || doc.archivo_original,
+      sha256: doc.sha256 || hint?.sha256 || '',
+      nombre_amigable: doc.nombre_amigable || doc.clase_documento,
+      clase_documento: doc.clase_documento,
+      carpeta_normativa: effectiveCarpetaNormativa,
+      nombre_estandarizado: doc.nombre_estandarizado,
+      ruta_destino_zip: doc.ruta_destino_zip || `${doc.carpeta_normativa}/${doc.nombre_estandarizado}`,
+      zipPathByMovement,
+      movementId,
+      movementLabel,
+      movementColor,
+      isBad,
+      badgeLabel,
+      reasons,
+      detectedDate: docDateStr,
+      materialPreview: docMatPreview,
+      fracciones: hint?.fracciones || [],
+      matchSummary,
+      isLocalOnly: false
+    };
+    docMetaByIndex[idx] = metaItem;
+    docMetaList.push(metaItem);
+    if (isBad) badDocs.push(metaItem);
+  });
+
+  movements.forEach(_finalizarPerfilMovimiento);
+
+  zeroFiles.forEach((zf, zIdx) => {
+    const metaZero = {
+      docKey: `ZERO::${zIdx}::${zf.archivo_original}`,
+      docIndex: -1,
+      archivo_original: zf.archivo_original,
+      nombre_amigable: 'Archivo vacío (0 bytes)',
+      clase_documento: 'ARCHIVO_VACIO_0KB',
+      carpeta_normativa: '99_DOCUMENTOS_CON_ERROR_O_NO_PERTENECEN',
+      nombre_estandarizado: zf.archivo_original,
+      ruta_destino_zip: `99_DOCUMENTOS_CON_ERROR_O_NO_PERTENECEN/${zf.archivo_original}`,
+      zipPathByMovement: `99_DOCUMENTOS_CON_ERROR_O_NO_PERTENECEN/${zf.archivo_original}`,
+      movementId: 'ANOMALIES',
+      movementLabel: 'En rojo / Dañado',
+      movementColor: 'rose',
+      isBad: true,
+      badgeLabel: 'ARCHIVO DAÑADO',
+      reasons: [{ code: 'ARCHIVO_DANADO', text: zf.reason || 'Archivo vacío (0 bytes) o dañado' }],
+      detectedDate: '',
+      materialPreview: '',
+      fracciones: [],
+      matchSummary: 'Archivo vacío (0 bytes)',
+      isLocalOnly: true
+    };
+    docMetaList.push(metaZero);
+    badDocs.push(metaZero);
+  });
+
+  const phantomMissingCount = nodes.filter(n => n.format === 'FALTANTE' || n.status === 'danger').length;
+  const totalFilesEvaluated = estructura.length + zeroFiles.length;
+  const badDocsCount = badDocs.length;
+  const validDocsCount = Math.max(0, totalFilesEvaluated - badDocsCount);
+  const badDocsPct = totalFilesEvaluated > 0 ? Math.round((badDocsCount / totalFilesEvaluated) * 1000) / 10 : 0;
+
+  const analysis = {
+    movements,
+    docMetaByIndex,
+    docMetaList,
+    badDocs,
+    stats: {
+      totalFilesEvaluated,
+      totalMovements: movements.length,
+      isMultiMovement: movements.length > 1,
+      validDocsCount,
+      badDocsCount,
+      badDocsPct,
+      phantomMissingCount
+    }
+  };
+
+  if (storeInState) {
+    BACKEND_STATE.movementAnalysis = analysis;
+    const validFilters = new Set(['ALL', 'ANOMALIES', ...movements.map(m => m.id)]);
+    if (!validFilters.has(BACKEND_STATE.activeMovementFilter)) {
+      BACKEND_STATE.activeMovementFilter = 'ALL';
+    }
+    const validMovIds = new Set(movements.map(m => m.id));
+    if (!BACKEND_STATE.activeWorkflowMovementId || !validMovIds.has(BACKEND_STATE.activeWorkflowMovementId)) {
+      BACKEND_STATE.activeWorkflowMovementId = movements[0]?.id || null;
+    }
+  }
+  return analysis;
+}
+
+function seleccionarFiltroMovimientoBuzon(filterId = 'ALL') {
+  BACKEND_STATE.activeMovementFilter = filterId || 'ALL';
+  if (BACKEND_STATE.currentGraph) {
+    renderDocumentosClasificadosEnBuzon(BACKEND_STATE.currentGraph);
+  }
+}
+
+function reasignarDocumentoAMovimiento(docKey, targetMovementId) {
+  if (!docKey || !targetMovementId) return;
+  if (targetMovementId === 'AUTO') {
+    delete BACKEND_STATE.manualMovementOverrides[docKey];
+  } else {
+    BACKEND_STATE.manualMovementOverrides[docKey] = targetMovementId;
+  }
+  if (BACKEND_STATE.currentGraph) {
+    analizarMovimientosYAnomalias(BACKEND_STATE.currentGraph);
+    renderBackendAnalysisDashboard(BACKEND_STATE.currentGraph);
+    renderDocumentosClasificadosEnBuzon(BACKEND_STATE.currentGraph);
+    sincronizarModulosConBackend(BACKEND_STATE.currentGraph, false);
+    renderSemanticGraph4Columns(BACKEND_STATE.currentGraph);
+    renderAuditorValidacionesEnComparator(BACKEND_STATE.currentGraph);
+    renderBarrasContextoMovimiento();
+    if (typeof window.renderWorkflowSummaryScreen === 'function') {
+      const secRes = document.getElementById('sec-resumen');
+      if (secRes && secRes.style.display !== 'none') window.renderWorkflowSummaryScreen();
+    }
+    if (typeof window.recordWorkflowAction === 'function') {
+      window.recordWorkflowAction('buzon', `Reasignó documento a ${targetMovementId}`, docKey);
+    }
+    showToast(`✓ Documento reasignado a ${targetMovementId}.`, 'success');
+  }
+}
+
+window.analizarMovimientosYAnomalias = analizarMovimientosYAnomalias;
+window.seleccionarFiltroMovimientoBuzon = seleccionarFiltroMovimientoBuzon;
+window.reasignarDocumentoAMovimiento = reasignarDocumentoAMovimiento;
+window.reorganizarZipPorMovimientos = reorganizarZipPorMovimientos;
 
 // ============================================================================
 // VISOR INTEGRADO DE ARCHIVOS ESPECÍFICOS DEL EXPEDIENTE
@@ -1194,24 +2995,71 @@ function _basenameLower(p) {
   return parts.length > 0 ? parts[parts.length - 1] : '';
 }
 
+function _candidatosRutasEntry(entry) {
+  const out = [];
+  const p = _normPathLower(entry?.relPath || entry?.name);
+  if (p) {
+    out.push(p);
+    if (p.includes('::')) {
+      p.split('::').filter(Boolean).forEach(part => out.push(part));
+    }
+  }
+  const sz = _normPathLower(entry?.sourceZip);
+  if (sz && p) out.push(`${sz}/${p}`, `${sz}::${p}`);
+  return out;
+}
+
 function buscarEntradaBinariaDocumento(doc, entriesList) {
   const list = Array.isArray(entriesList) ? entriesList : (BACKEND_STATE.fileEntries || []);
   if (!doc || list.length === 0) return null;
 
-  const targetPaths = [doc.ruta_destino_zip, doc.ruta_interna_origen].map(_normPathLower).filter(Boolean);
-  const targetNames = [doc.archivo_original, doc.nombre_estandarizado].map(_basenameLower).filter(Boolean);
+  // 1. Coincidencia criptográfica exacta por SHA-256 (desempata archivos con nombre idéntico entre movimientos)
+  const docSha = String(doc.sha256 || '').trim().toLowerCase();
+  if (docSha && docSha !== 'n/a') {
+    const bySha = list.find(e => String(e.sha256 || '').trim().toLowerCase() === docSha);
+    if (bySha) return bySha;
+  }
 
+  // 2. Coincidencia exacta por ruta interna o destino ZIP
+  const targetPaths = [doc.ruta_interna_origen, doc.ruta_destino_zip].map(_normPathLower).filter(Boolean);
   for (const tp of targetPaths) {
-    const exact = list.find(e => _normPathLower(e.relPath || e.name) === tp);
+    const exact = list.find(e => _candidatosRutasEntry(e).includes(tp));
     if (exact) return exact;
   }
+
+  // 3. Coincidencia por sufijo de ruta (/ o ::)
   for (const tp of targetPaths) {
-    const suffix = list.find(e => _normPathLower(e.relPath || e.name).endsWith('/' + tp));
+    const suffix = list.find(e => _candidatosRutasEntry(e).some(cand => cand.endsWith('/' + tp) || cand.endsWith('::' + tp)));
     if (suffix) return suffix;
   }
-  for (const tn of targetNames) {
-    const baseExact = list.find(e => _basenameLower(e.name) === tn || _basenameLower(e.relPath) === tn);
-    if (baseExact) return baseExact;
+
+  // 4. Coincidencia por nombre estandarizado único
+  const stdBase = _basenameLower(doc.nombre_estandarizado);
+  if (stdBase) {
+    const stdMatches = list.filter(e => _basenameLower(e.name) === stdBase || _basenameLower(e.relPath) === stdBase);
+    if (stdMatches.length === 1) return stdMatches[0];
+    if (stdMatches.length > 1 && Number(doc.peso_kb) > 0) {
+      return [...stdMatches].sort((a, b) =>
+        Math.abs(((Number(a.byteLength) || 0) / 1024) - Number(doc.peso_kb)) -
+        Math.abs(((Number(b.byteLength) || 0) / 1024) - Number(doc.peso_kb))
+      )[0];
+    }
+  }
+
+  // 5. Coincidencia por archivo original desempatando por peso_kb si existe en ambos movimientos
+  const origBase = _basenameLower(doc.archivo_original);
+  if (origBase) {
+    const baseMatches = list.filter(e => _basenameLower(e.name) === origBase || _basenameLower(e.relPath) === origBase);
+    if (baseMatches.length === 1) return baseMatches[0];
+    if (baseMatches.length > 1) {
+      if (Number(doc.peso_kb) > 0) {
+        return [...baseMatches].sort((a, b) =>
+          Math.abs(((Number(a.byteLength) || 0) / 1024) - Number(doc.peso_kb)) -
+          Math.abs(((Number(b.byteLength) || 0) / 1024) - Number(doc.peso_kb))
+        )[0];
+      }
+      return baseMatches[0];
+    }
   }
   return null;
 }
@@ -1226,19 +3074,15 @@ async function asegurarEntradasExpedienteParaVisor() {
   const zipResp = await fetch(`${API_BASE_URL}/expedientes/${encodeURIComponent(String(dbId))}/exportar-zip`);
   if (!zipResp.ok) throw new Error(`HTTP ${zipResp.status}`);
   const buf = await zipResp.arrayBuffer();
-  const zip = await JSZip.loadAsync(buf);
-  const unpacked = [];
-  zip.forEach((relPath, zipEntry) => {
-    if (zipEntry.dir) return;
-    const base = relPath.split('/').pop() || relPath;
-    if (esArchivoSistemaOBasura({ size: 1 }, relPath)) return;
-    unpacked.push({
-      name: base,
-      relPath,
-      getText: () => zipEntry.async('string'),
-      getUint8: () => zipEntry.async('uint8array')
-    });
-  });
+  const unpacked = await _desempaquetarZipLocal(buf, `EXPEDIENTE_${dbId}.zip`, '', 0);
+  for (const uEntry of unpacked) {
+    const u8 = await uEntry.getUint8().catch(() => null);
+    if (u8) {
+      uEntry._cachedU8 = u8;
+      uEntry.byteLength = u8.length;
+      uEntry.sha256 = await _sha256HexFromUint8(u8);
+    }
+  }
   BACKEND_STATE.fileEntries = unpacked;
   if (BACKEND_STATE.expedienteMeta) {
     BACKEND_STATE.expedienteMeta.fileEntries = unpacked;
@@ -1246,13 +3090,245 @@ async function asegurarEntradasExpedienteParaVisor() {
   return unpacked;
 }
 
-async function abrirArchivoExpediente(docIndex) {
+function _colLettersToIdx(colRef) {
+  const letters = String(colRef || '').replace(/[^A-Z]/gi, '').toUpperCase();
+  let n = 0;
+  for (let i = 0; i < letters.length; i++) {
+    n = n * 26 + (letters.charCodeAt(i) - 64);
+  }
+  return Math.max(0, n - 1);
+}
+
+function _decodeXmlEntities(s) {
+  return String(s || '')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+async function _renderXlsxPreviewHtml(u8, filename) {
+  if (!u8 || typeof JSZip === 'undefined') return null;
+  try {
+    const zip = await JSZip.loadAsync(u8);
+    const shared = [];
+    const ssFile = zip.file('xl/sharedStrings.xml');
+    if (ssFile) {
+      const ssXml = await ssFile.async('string');
+      const siRe = /<si\b[^>]*>([\s\S]*?)<\/si>/gi;
+      let siM;
+      while ((siM = siRe.exec(ssXml)) !== null) {
+        const inner = siM[1];
+        const parts = [];
+        const tRe = /<t\b[^>]*>([\s\S]*?)<\/t>/gi;
+        let tM;
+        while ((tM = tRe.exec(inner)) !== null) parts.push(_decodeXmlEntities(tM[1]));
+        shared.push(parts.join(''));
+      }
+    }
+
+    const sheetNames = Object.keys(zip.files)
+      .filter(n => /^xl\/worksheets\/sheet\d+\.xml$/i.test(n) && !zip.files[n].dir)
+      .sort()
+      .slice(0, 3);
+    if (sheetNames.length === 0) return null;
+
+    const sections = [];
+    for (let sIdx = 0; sIdx < sheetNames.length; sIdx++) {
+      const sXml = await zip.files[sheetNames[sIdx]].async('string');
+      const rows = [];
+      const rowRe = /<row\b[^>]*>([\s\S]*?)<\/row>/gi;
+      let rM;
+      while ((rM = rowRe.exec(sXml)) !== null && rows.length < 150) {
+        const cells = [];
+        const cRe = /<c\b([^>]*)>([\s\S]*?)<\/c>/gi;
+        let cM;
+        while ((cM = cRe.exec(rM[1])) !== null) {
+          const attrs = cM[1] || '';
+          const body = cM[2] || '';
+          const refM = attrs.match(/\br="([A-Z]+\d+)"/i);
+          const typeM = attrs.match(/\bt="([^"]+)"/i);
+          const colIdx = refM ? _colLettersToIdx(refM[1]) : cells.length;
+          let val = '';
+          if (typeM && typeM[1] === 'inlineStr') {
+            const itM = body.match(/<t\b[^>]*>([\s\S]*?)<\/t>/i);
+            val = itM ? _decodeXmlEntities(itM[1]) : '';
+          } else {
+            const vM = body.match(/<v\b[^>]*>([\s\S]*?)<\/v>/i);
+            if (vM) {
+              const rawV = _decodeXmlEntities(vM[1]);
+              val = (typeM && typeM[1] === 's') ? (shared[Number(rawV)] ?? rawV) : rawV;
+            }
+          }
+          while (cells.length < colIdx && cells.length < 24) cells.push('');
+          if (colIdx < 24) cells[colIdx] = val;
+        }
+        if (cells.some(c => String(c).trim() !== '')) rows.push(cells);
+      }
+
+      const maxCols = Math.max(1, rows.reduce((mx, r) => Math.max(mx, r.length), 0));
+      const rowsHtml = rows.length > 0
+        ? rows.map((r, rIdx) => `
+            <tr class="${rIdx === 0 ? 'bg-slate-100 dark:bg-gray-800 font-bold' : 'bg-white dark:bg-gray-900 hover:bg-slate-50 dark:hover:bg-gray-800/60'} border-b border-slate-200 dark:border-gray-800">
+              <td class="px-2.5 py-1.5 font-mono text-[10px] text-slate-400 border-r border-slate-200 dark:border-gray-800 select-none">${rIdx + 1}</td>
+              ${Array.from({ length: maxCols }, (_, ci) => `<td class="px-3 py-1.5 text-xs text-slate-800 dark:text-gray-200 border-r border-slate-100 dark:border-gray-800/80 whitespace-pre-wrap break-words max-w-xs">${esc(r[ci] ?? '')}</td>`).join('')}
+            </tr>
+          `).join('')
+        : '<tr><td class="p-4 text-xs text-slate-500">Hoja sin datos visibles.</td></tr>';
+
+      sections.push(`
+        <div class="rounded-2xl border border-slate-200 dark:border-gray-700 overflow-hidden bg-white dark:bg-gray-900 shadow-sm">
+          <div class="px-4 py-2 bg-emerald-50 dark:bg-emerald-950/40 border-b border-slate-200 dark:border-gray-700 flex items-center justify-between text-xs font-bold text-emerald-800 dark:text-emerald-300">
+            <span><i class="fa-solid fa-file-excel mr-1.5"></i>${esc(filename)} · Hoja ${sIdx + 1}</span>
+            <span class="font-mono text-[11px]">${rows.length} fila(s)</span>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="w-full text-left border-collapse">${rowsHtml}</table>
+          </div>
+        </div>
+      `);
+    }
+    return `<div class="p-4 sm:p-6 space-y-5">${sections.join('')}</div>`;
+  } catch (err) {
+    console.warn('No se pudo renderizar XLSX en visor:', err);
+    return null;
+  }
+}
+
+function _obtenerItemsVisiblesEnVisor(filterId = null) {
+  const estructura = BACKEND_STATE.currentGraph?.estructura_ordenada || [];
+  const analysis = BACKEND_STATE.movementAnalysis || (BACKEND_STATE.currentGraph ? analizarMovimientosYAnomalias(BACKEND_STATE.currentGraph, { storeInState: false }) : null);
+  const docMetaByIndex = analysis?.docMetaByIndex || {};
+  const activeMov = filterId || BACKEND_STATE.viewerMovementFilter || 'ALL';
+
+  const allItems = estructura.map((doc, idx) => ({
+    docIndex: idx,
+    doc,
+    metaItem: docMetaByIndex[idx] || {
+      movementId: 'MOV_1',
+      movementLabel: 'MOV 01',
+      isBad: false,
+      carpeta_normativa: doc.carpeta_normativa
+    }
+  }));
+
+  if (activeMov === 'ALL') return allItems;
+  if (activeMov === 'ANOMALIES') return allItems.filter(it => Boolean(it.metaItem?.isBad));
+  return allItems.filter(it => !it.metaItem?.isBad && it.metaItem?.movementId === activeMov);
+}
+
+function renderVisorMovimientoBar() {
+  const bar = document.getElementById('fv-movement-bar');
+  if (!bar) return;
+  const estructura = BACKEND_STATE.currentGraph?.estructura_ordenada || [];
+  if (estructura.length === 0) {
+    bar.innerHTML = '';
+    bar.classList.add('hidden');
+    return;
+  }
+
+  const analysis = BACKEND_STATE.movementAnalysis || analizarMovimientosYAnomalias(BACKEND_STATE.currentGraph, { storeInState: false });
+  const movements = analysis?.movements || [];
+  const badCount = analysis?.stats?.badDocsCount || 0;
+  const activeMov = BACKEND_STATE.viewerMovementFilter || 'ALL';
+  const items = _obtenerItemsVisiblesEnVisor(activeMov);
+  const curIdx = BACKEND_STATE.viewerActiveDocIndex;
+  const curPos = items.findIndex(it => it.docIndex === curIdx);
+
+  const tabBtn = (id, label, count) => {
+    const sel = activeMov === id;
+    const cls = sel
+      ? (id === 'ANOMALIES' ? 'bg-rose-600 text-white border-rose-700' : 'bg-blue-600 text-white border-blue-700')
+      : (id === 'ANOMALIES' && count > 0
+        ? 'bg-rose-50 hover:bg-rose-100 text-rose-700 border-rose-300 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-700'
+        : 'bg-slate-100 hover:bg-slate-200 dark:bg-gray-800 dark:hover:bg-gray-700 text-slate-700 dark:text-gray-200 border-slate-200 dark:border-gray-700');
+    return `
+      <button type="button" onclick="cambiarMovimientoEnVisor('${esc(id)}')" class="px-2.5 py-1 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${cls}">
+        <span>${esc(label)}</span>
+        <span class="px-1.5 py-0.2 rounded-full text-[10px] font-mono ${sel ? 'bg-white/20 text-white' : 'bg-white dark:bg-gray-900 text-slate-700 dark:text-gray-300'}">${count}</span>
+      </button>
+    `;
+  };
+
+  const optionsHtml = items.map((it, i) => {
+    const movTag = it.metaItem?.movementLabel || 'MOV 01';
+    const selAttr = it.docIndex === curIdx ? 'selected' : '';
+    return `<option value="${it.docIndex}" ${selAttr}>#${i + 1} · [${esc(movTag)}] ${esc(it.doc.archivo_original)} (${esc(it.metaItem?.carpeta_normativa || it.doc.carpeta_normativa || '')})</option>`;
+  }).join('');
+
+  bar.classList.remove('hidden');
+  bar.innerHTML = `
+    <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+      <div class="flex flex-wrap items-center gap-1.5">
+        <span class="text-[10px] font-bold uppercase tracking-wider text-slate-400 mr-1">Movimiento:</span>
+        ${tabBtn('ALL', 'Todos', estructura.length)}
+        ${movements.map(mv => tabBtn(mv.id, `${mv.shortLabel}${mv.pedimento ? ' · ' + mv.pedimento : ''}`, mv.docIndices.length)).join('')}
+        ${badCount > 0 ? tabBtn('ANOMALIES', 'En rojo', badCount) : ''}
+      </div>
+      <div class="flex items-center gap-2 min-w-0">
+        <button type="button" onclick="navegarVisorArchivo(-1)" ${items.length <= 1 ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-gray-700 bg-slate-50 dark:bg-gray-800 hover:border-blue-400 text-xs font-bold text-slate-700 dark:text-gray-200 disabled:opacity-40 cursor-pointer shrink-0" title="Archivo anterior (←)">
+          <i class="fa-solid fa-chevron-left"></i>
+        </button>
+        <select id="fv-file-select" onchange="abrirArchivoExpediente(Number(this.value))" class="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-gray-700 bg-white dark:bg-gray-900 text-xs font-mono text-slate-800 dark:text-gray-100 max-w-xs sm:max-w-sm truncate">
+          ${optionsHtml || '<option value="">Sin archivos en este movimiento</option>'}
+        </select>
+        <span class="text-[11px] font-mono text-slate-500 dark:text-gray-400 whitespace-nowrap shrink-0">${curPos >= 0 ? `${curPos + 1}/${items.length}` : `0/${items.length}`}</span>
+        <button type="button" onclick="navegarVisorArchivo(1)" ${items.length <= 1 ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-gray-700 bg-slate-50 dark:bg-gray-800 hover:border-blue-400 text-xs font-bold text-slate-700 dark:text-gray-200 disabled:opacity-40 cursor-pointer shrink-0" title="Siguiente archivo (→)">
+          <i class="fa-solid fa-chevron-right"></i>
+        </button>
+      </div>
+    </div>
+  `;
+}
+
+async function abrirVisorPorMovimiento(movementId = 'ALL') {
+  const items = _obtenerItemsVisiblesEnVisor(movementId);
+  if (items.length === 0) {
+    if (typeof showToast === 'function') {
+      showToast(`No hay archivos cargados para visualizar en ${movementId}.`, 'info');
+    }
+    return;
+  }
+  BACKEND_STATE.viewerMovementFilter = movementId || 'ALL';
+  await abrirArchivoExpediente(items[0].docIndex, movementId);
+}
+
+async function cambiarMovimientoEnVisor(movementId = 'ALL') {
+  BACKEND_STATE.viewerMovementFilter = movementId || 'ALL';
+  const items = _obtenerItemsVisiblesEnVisor(movementId);
+  if (items.length > 0) {
+    const keepSame = items.find(it => it.docIndex === BACKEND_STATE.viewerActiveDocIndex);
+    await abrirArchivoExpediente((keepSame || items[0]).docIndex, movementId);
+  } else {
+    renderVisorMovimientoBar();
+  }
+}
+
+async function navegarVisorArchivo(delta = 1) {
+  const items = _obtenerItemsVisiblesEnVisor(BACKEND_STATE.viewerMovementFilter || 'ALL');
+  if (items.length === 0) return;
+  const pos = items.findIndex(it => it.docIndex === BACKEND_STATE.viewerActiveDocIndex);
+  const nextPos = pos < 0 ? 0 : (pos + delta + items.length) % items.length;
+  await abrirArchivoExpediente(items[nextPos].docIndex, BACKEND_STATE.viewerMovementFilter || 'ALL');
+}
+
+async function abrirArchivoExpediente(docIndex, movementFilterOpt = null) {
   const estructura = BACKEND_STATE.currentGraph?.estructura_ordenada || [];
   const idx = Number(docIndex);
   const doc = Number.isInteger(idx) && idx >= 0 && idx < estructura.length ? estructura[idx] : null;
   if (!doc) {
     if (typeof showToast === 'function') showToast('No se encontró la referencia del archivo seleccionado.', 'error');
     return;
+  }
+
+  const analysis = BACKEND_STATE.movementAnalysis || (BACKEND_STATE.currentGraph ? analizarMovimientosYAnomalias(BACKEND_STATE.currentGraph, { storeInState: false }) : null);
+  const metaItem = analysis?.docMetaByIndex?.[idx] || null;
+  BACKEND_STATE.viewerActiveDocIndex = idx;
+  if (movementFilterOpt) {
+    BACKEND_STATE.viewerMovementFilter = movementFilterOpt;
+  } else if (!BACKEND_STATE.viewerMovementFilter) {
+    BACKEND_STATE.viewerMovementFilter = metaItem?.movementId || 'ALL';
   }
 
   let entry = buscarEntradaBinariaDocumento(doc);
@@ -1272,18 +3348,21 @@ async function abrirArchivoExpediente(docIndex) {
     return;
   }
 
-  const u8 = await entry.getUint8();
+  const u8 = entry._cachedU8 || (await entry.getUint8());
   const filename = doc.archivo_original || entry.name || 'archivo';
   const mime = detectarMimeArchivo(filename);
-  const blob = new Blob([u8], { type: mime });
 
-  if (BACKEND_STATE.viewerBlobUrl) {
+  if (BACKEND_STATE.viewerBlobUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
     try {
       URL.revokeObjectURL(BACKEND_STATE.viewerBlobUrl);
     } catch (e) {}
   }
-  const url = URL.createObjectURL(blob);
-  BACKEND_STATE.viewerBlobUrl = url;
+  let url = '#';
+  if (typeof Blob !== 'undefined' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+    const blob = new Blob([u8], { type: mime });
+    url = URL.createObjectURL(blob);
+    BACKEND_STATE.viewerBlobUrl = url;
+  }
 
   const modal = document.getElementById('file-viewer-modal');
   const titleEl = document.getElementById('fv-title');
@@ -1292,10 +3371,17 @@ async function abrirArchivoExpediente(docIndex) {
   const downloadEl = document.getElementById('fv-download-link');
   const bodyEl = document.getElementById('fv-body');
 
+  const metaParts = [
+    metaItem?.movementLabel || 'MOV 01',
+    doc.nombre_amigable || doc.clase_documento || '',
+    metaItem?.carpeta_normativa || doc.carpeta_normativa || '',
+    metaItem?.detectedDate ? `Fecha: ${metaItem.detectedDate}` : '',
+    metaItem?.materialPreview ? `Material: ${metaItem.materialPreview}` : '',
+    `${Number(doc.peso_kb || (u8.length / 1024)).toFixed(2)} KB`
+  ].filter(Boolean);
+
   if (titleEl) titleEl.textContent = filename;
-  if (metaEl) {
-    metaEl.textContent = `${doc.nombre_amigable || doc.clase_documento || ''} · ${doc.carpeta_normativa || ''} · ${Number(doc.peso_kb || (u8.length / 1024)).toFixed(2)} KB`;
-  }
+  if (metaEl) metaEl.textContent = metaParts.join(' · ');
   if (openTabEl) openTabEl.href = url;
   if (downloadEl) {
     downloadEl.href = url;
@@ -1308,13 +3394,15 @@ async function abrirArchivoExpediente(docIndex) {
       bodyEl.innerHTML = `<iframe src="${url}" title="${esc(filename)}" class="w-full h-full border-0 bg-white"></iframe>`;
     } else if (mime.startsWith('image/')) {
       bodyEl.innerHTML = `<div class="w-full h-full flex items-center justify-center p-6"><img src="${url}" alt="${esc(filename)}" class="max-w-full max-h-full object-contain rounded-xl shadow-lg bg-white"></div>`;
-    } else if (mime.startsWith('text/') || mime === 'application/xml;charset=utf-8' || mime.startsWith('application/json')) {
-      let decoded = '';
-      try {
-        decoded = new TextDecoder('utf-8').decode(u8);
-      } catch (e) {
-        decoded = Array.from(u8).map(b => String.fromCharCode(b)).join('');
+    } else if (lower.endsWith('.xlsx')) {
+      const xlsxHtml = await _renderXlsxPreviewHtml(u8, filename);
+      if (xlsxHtml) {
+        bodyEl.innerHTML = xlsxHtml;
+      } else {
+        bodyEl.innerHTML = `<div class="p-8 text-center text-xs text-slate-500">No se pudo previsualizar el archivo Excel. Usa el botón <strong>Descargar</strong>.</div>`;
       }
+    } else if (mime.startsWith('text/') || mime === 'application/xml;charset=utf-8' || mime.startsWith('application/json')) {
+      const decoded = _decodificarBytesTexto(u8, 'utf-8', 600000);
       const linePrefix = lower.endsWith('.xml') ? 'XML' : 'TEXTO';
       bodyEl.innerHTML = `
         <div class="p-4 sm:p-6">
@@ -1330,7 +3418,7 @@ async function abrirArchivoExpediente(docIndex) {
           </div>
           <h4 class="text-base font-bold text-slate-900 dark:text-white mb-1">${esc(filename)}</h4>
           <p class="text-xs sm:text-sm text-slate-500 dark:text-gray-400 max-w-md mb-5">
-            Este formato (${esc(doc.extension || mime)}) no se previsualiza directamente en el navegador. Descárgalo para abrirlo con tu aplicación local (por ejemplo Excel).
+            Este formato (${esc(doc.extension || mime)}) no se previsualiza directamente en el navegador. Descárgalo para abrirlo con tu aplicación local.
           </p>
           <a href="${url}" download="${esc(filename)}" class="px-5 py-2.5 rounded-full bg-blue-600 hover:bg-blue-700 text-white text-xs sm:text-sm font-bold shadow-md inline-flex items-center gap-2">
             <i class="fa-solid fa-download"></i>
@@ -1341,20 +3429,27 @@ async function abrirArchivoExpediente(docIndex) {
     }
   }
 
+  renderVisorMovimientoBar();
   if (modal) {
     modal.classList.remove('hidden');
   }
   if (typeof window.recordWorkflowAction === 'function') {
-    window.recordWorkflowAction('buzon', `Abrió archivo: ${filename}`, `${doc.carpeta_normativa || ''} · ${Number(doc.peso_kb || (u8.length / 1024)).toFixed(1)} KB`);
+    window.recordWorkflowAction('buzon', `Abrió archivo [${metaItem?.movementLabel || 'MOV 01'}]: ${filename}`, `${metaItem?.carpeta_normativa || doc.carpeta_normativa || ''} · ${Number(doc.peso_kb || (u8.length / 1024)).toFixed(1)} KB`);
   }
 }
 
 function cerrarVisorArchivoExpediente() {
   const modal = document.getElementById('file-viewer-modal');
   const bodyEl = document.getElementById('fv-body');
+  const barEl = document.getElementById('fv-movement-bar');
   if (modal) modal.classList.add('hidden');
   if (bodyEl) bodyEl.innerHTML = '';
-  if (BACKEND_STATE.viewerBlobUrl) {
+  if (barEl) {
+    barEl.innerHTML = '';
+    barEl.classList.add('hidden');
+  }
+  BACKEND_STATE.viewerActiveDocIndex = null;
+  if (BACKEND_STATE.viewerBlobUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
     try {
       URL.revokeObjectURL(BACKEND_STATE.viewerBlobUrl);
     } catch (e) {}
@@ -1363,29 +3458,433 @@ function cerrarVisorArchivoExpediente() {
 }
 
 document.addEventListener('keydown', (e) => {
+  const modal = document.getElementById('file-viewer-modal');
+  if (!modal || modal.classList.contains('hidden')) return;
   if (e.key === 'Escape') {
-    const modal = document.getElementById('file-viewer-modal');
-    if (modal && !modal.classList.contains('hidden')) {
-      cerrarVisorArchivoExpediente();
-    }
+    cerrarVisorArchivoExpediente();
+  } else if (e.key === 'ArrowLeft' && !/^(INPUT|SELECT|TEXTAREA)$/i.test(e.target?.tagName || '')) {
+    navegarVisorArchivo(-1);
+  } else if (e.key === 'ArrowRight' && !/^(INPUT|SELECT|TEXTAREA)$/i.test(e.target?.tagName || '')) {
+    navegarVisorArchivo(1);
   }
 });
 
 window.detectarMimeArchivo = detectarMimeArchivo;
 window.buscarEntradaBinariaDocumento = buscarEntradaBinariaDocumento;
 window.abrirArchivoExpediente = abrirArchivoExpediente;
+window.abrirVisorPorMovimiento = abrirVisorPorMovimiento;
+window.cambiarMovimientoEnVisor = cambiarMovimientoEnVisor;
+window.navegarVisorArchivo = navegarVisorArchivo;
 window.cerrarVisorArchivoExpediente = cerrarVisorArchivoExpediente;
 
-function renderSelectorCovesExpediente() {
+function _resolverMovimientoDeRecurso(res, analysis) {
+  const movements = analysis?.movements || [];
+  if (movements.length === 0) return null;
+  if (movements.length === 1) return movements[0].id;
+
+  const docList = analysis?.docMetaList || [];
+  const resSha = String(res?._sourceSha256 || res?.sha256 || '').trim().toLowerCase();
+  if (resSha && resSha !== 'n/a') {
+    const bySha = docList.find(m => String(m.sha256 || '').trim().toLowerCase() === resSha && !m.isBad && m.movementId !== 'ANOMALIES');
+    if (bySha) return bySha.movementId;
+  }
+
+  const resRel = _normPathLower(res?._sourceRelPath || res?.relPath || res?._sourceName || res?.name);
+  if (resRel) {
+    const byExactPath = docList.find(m => {
+      if (m.isBad || m.movementId === 'ANOMALIES') return false;
+      const cand = _normPathLower(m.ruta_interna_origen || m.archivo_original);
+      return cand === resRel || cand.endsWith('/' + resRel) || cand.endsWith('::' + resRel) || resRel.endsWith('/' + cand) || resRel.endsWith('::' + cand);
+    });
+    if (byExactPath) return byExactPath.movementId;
+  }
+
+  const ped = String(res?._pedimentoHint || res?.pedimento || '').trim();
+  if (ped) {
+    const byPed = movements.find(mv => String(mv.pedimento || '').trim() === ped);
+    if (byPed) return byPed.id;
+  }
+
+  const invRef = String(res?._coveFolio || res?.numeroFacturaOriginal || '').trim().toUpperCase();
+  if (invRef) {
+    const byInv = movements.find(mv => mv.invoiceRefs && mv.invoiceRefs.has(invRef));
+    if (byInv) return byInv.id;
+  }
+
+  if (resRel) {
+    const segs = _extraerSegmentosCarpetaSinNormativas(resRel.replace(/::/g, '/'));
+    const topDir = String(segs[0] || '').toLowerCase();
+    if (topDir) {
+      const byFolder = movements.find(mv => {
+        const mvFolders = Array.from(mv.folders || []).map(f => String(f).toLowerCase());
+        return mvFolders.includes(topDir) || String(mv.folderName || '').toLowerCase().includes(topDir);
+      });
+      if (byFolder) return byFolder.id;
+    }
+  }
+  return null;
+}
+
+function obtenerContextoMovimientoActivo(movementIdOpt = null) {
+  const graph = BACKEND_STATE.currentGraph || null;
+  const meta = BACKEND_STATE.expedienteMeta || {};
+  const analysis = BACKEND_STATE.movementAnalysis || (graph ? analizarMovimientosYAnomalias(graph, { storeInState: false }) : null);
+  const movements = analysis?.movements || [];
+  if (!graph || movements.length === 0) return null;
+
+  const targetId = movementIdOpt || BACKEND_STATE.activeWorkflowMovementId || movements[0].id;
+  const movement = movements.find(m => m.id === targetId) || movements[0];
+  const isMultiMovement = movements.length > 1;
+  const estructura = graph.estructura_ordenada || [];
+  const docIndicesSet = new Set(movement.docIndices || []);
+  const docs = estructura.filter((_, idx) => docIndicesSet.has(idx));
+
+  const m3List = Array.isArray(meta.m3List) ? meta.m3List : [];
+  const matchingM3s = m3List.filter(m => {
+    const rId = _resolverMovimientoDeRecurso(m, analysis);
+    if (rId) return rId === movement.id;
+    if (movement.pedimento && m.pedimento) return String(m.pedimento) === String(movement.pedimento);
+    return !isMultiMovement;
+  });
+  const m3 = matchingM3s[0] || (!isMultiMovement ? meta.m3 : null);
+
+  const allCoves = Array.isArray(meta.coveList) ? meta.coveList : [];
+  const coveEntries = [];
+  allCoves.forEach((cRec, globalIdx) => {
+    const ownerMov = _resolverMovimientoDeRecurso(cRec, analysis);
+    if (ownerMov === movement.id || (!ownerMov && !isMultiMovement)) {
+      coveEntries.push({ cove: cRec, globalIndex: globalIdx });
+    }
+  });
+
+  const allSatCfdis = Array.isArray(meta.satCfdiList) ? meta.satCfdiList : [];
+  const satCfdiList = allSatCfdis.filter(cf => {
+    const ownerMov = _resolverMovimientoDeRecurso(cf, analysis);
+    return ownerMov === movement.id || (!ownerMov && !isMultiMovement);
+  });
+
+  const docsShaSet = new Set(docs.map(d => String(d.sha256 || '').trim().toLowerCase()).filter(s => s && s !== 'n/a'));
+  const docsPathSet = new Set(docs.flatMap(d => [_normPathLower(d.ruta_interna_origen), _normPathLower(d.archivo_original)].filter(Boolean)));
+  const docsNameSet = new Set(docs.map(d => _basenameLower(d.archivo_original)).filter(Boolean));
+  const allNodes = graph.nodes || [];
+  const allEdges = graph.edges || [];
+
+  let graphNodes = allNodes;
+  let graphEdges = allEdges;
+  if (isMultiMovement && allNodes.length > 0) {
+    const matchedNodes = allNodes.filter(n => {
+      const nSha = String(n?.lineage?.sha256 || '').trim().toLowerCase();
+      if (nSha && docsShaSet.has(nSha)) return true;
+      const nFile = _normPathLower(n?.lineage?.archivoOrigen);
+      if (nFile && (docsPathSet.has(nFile) || docsNameSet.has(_basenameLower(nFile)))) return true;
+      const nFolio = String(n?.folio || '').toUpperCase();
+      if (movement.pedimento && nFolio.includes(String(movement.pedimento).toUpperCase())) return true;
+      return false;
+    });
+    if (matchedNodes.length > 0) {
+      graphNodes = matchedNodes;
+      const nodeIdSet = new Set(matchedNodes.map(n => n.id));
+      graphEdges = allEdges.filter(e => nodeIdSet.has(e.from || e.from_node) && nodeIdSet.has(e.to));
+    }
+  }
+
+  const globalId = graph.identidad || {};
+  const pedimento = movement.pedimento || m3?.pedimento || (!isMultiMovement && globalId.numero_pedimento !== 'SIN_PEDIMENTO' ? globalId.numero_pedimento : '') || '';
+  const patente = movement.patente || m3?.patente || (!isMultiMovement && globalId.patente !== 'DESC' ? globalId.patente : '') || '';
+  const aduana = movement.aduana || m3?.aduana || (!isMultiMovement && globalId.aduana !== 'DESC' ? globalId.aduana : '') || '';
+  const cvePedimento = movement.cvePedimento || m3?.cvePedimento || (!isMultiMovement && globalId.cve_pedimento !== 'DESC' ? globalId.cve_pedimento : '') || '';
+  const rfc = movement.rfc || m3?.rfcMx || (!isMultiMovement && globalId.rfc !== 'SIN_RFC' && globalId.rfc !== 'DESC' ? globalId.rfc : '') || '';
+
+  let calcScoped = null;
+  const globalCalc = graph.calculo_aduanal || null;
+  if (!isMultiMovement) {
+    calcScoped = globalCalc;
+  } else if (globalCalc && pedimento && String(globalId.numero_pedimento || '') === String(pedimento)) {
+    calcScoped = globalCalc;
+  } else if (m3) {
+    const tc = Number(m3.tipoCambio) || Number(globalCalc?.tipoCambio) || 0;
+    const valUsd = (m3.partidas551 || []).reduce((acc, p) => acc + (Number(p.valorDolares) || 0), 0) ||
+      (m3.facturas505 || []).reduce((acc, f) => acc + (Number(f.valorDolares) || 0), 0);
+    const valComercialMxn = (m3.partidas551 || []).reduce((acc, p) => acc + (Number(p.valorComercialMxn) || 0), 0) ||
+      (tc > 0 && valUsd > 0 ? Math.round(valUsd * tc * 100) / 100 : 0);
+    if (valUsd > 0 || valComercialMxn > 0 || m3.cvePedimento) {
+      calcScoped = {
+        fuenteDatos: `SAAI M3 ${movement.shortLabel}`,
+        tipoOperacion: m3.tipoOperacion === 'TOCE.EXP' ? 'EXPORTACION_RETORNO' : 'IMPORTACION',
+        cvePedimento: m3.cvePedimento || cvePedimento || '',
+        tipoCambio: tc,
+        monedasDetectadas: [m3.moneda505 || 'USD'],
+        totalPartidas551: (m3.partidas551 || []).length || 1,
+        valorFacturasUsd: Math.round(valUsd * 100) / 100,
+        valorPartidasUsd: Math.round(valUsd * 100) / 100,
+        valorComercialMxn: Math.round(valComercialMxn * 100) / 100,
+        fletesMxn: 0,
+        segurosMxn: 0,
+        embalajesMxn: 0,
+        otrosIncrementablesMxn: 0,
+        totalIncrementablesMxn: 0,
+        valorAduanaMxn: Math.round(valComercialMxn * 100) / 100,
+        contribuciones: [],
+        validaciones: [],
+        exposicionMultasMxn: 0,
+        estadoAritmetico: `Datos aislados ${movement.shortLabel}`
+      };
+    }
+  } else if (coveEntries.length > 0) {
+    const valUsd = coveEntries.reduce((acc, entry) => {
+      return acc + (entry.cove.mercancias || []).reduce((a2, m) => a2 + (Number(m.valorDolares || m.valorTotal) || 0), 0);
+    }, 0);
+    const tc = Number(coveEntries[0].cove.tipoCambio) || 0;
+    const valComMxn = tc > 0 && valUsd > 0 ? Math.round(valUsd * tc * 100) / 100 : 0;
+    if (valUsd > 0) {
+      calcScoped = {
+        fuenteDatos: `COVE/CFDI ${movement.shortLabel}`,
+        tipoOperacion: coveEntries[0].cove.tipoOperacion === 'TOCE.EXP' ? 'EXPORTACION_RETORNO' : 'IMPORTACION',
+        cvePedimento: cvePedimento || '',
+        tipoCambio: tc,
+        monedasDetectadas: [coveEntries[0].cove.tipoMoneda || 'USD'],
+        totalPartidas551: coveEntries[0].cove.mercancias?.length || 1,
+        valorFacturasUsd: Math.round(valUsd * 100) / 100,
+        valorPartidasUsd: Math.round(valUsd * 100) / 100,
+        valorComercialMxn: valComMxn,
+        fletesMxn: 0,
+        segurosMxn: 0,
+        embalajesMxn: 0,
+        otrosIncrementablesMxn: 0,
+        totalIncrementablesMxn: 0,
+        valorAduanaMxn: valComMxn,
+        contribuciones: [],
+        validaciones: [],
+        exposicionMultasMxn: 0,
+        estadoAritmetico: `Comprobante ${movement.shortLabel}`
+      };
+    }
+  }
+
+  return {
+    analysis,
+    movements,
+    movement,
+    movementId: movement.id,
+    shortLabel: movement.shortLabel,
+    fileTag: isMultiMovement ? String(movement.shortLabel || movement.id).replace(/\s+/g, '').toUpperCase() : '',
+    isMultiMovement,
+    docs,
+    m3,
+    coveEntries,
+    satCfdiList,
+    defaultSatCfdi: satCfdiList[0] || null,
+    graphNodes,
+    graphEdges,
+    calcScoped,
+    pedimento,
+    patente,
+    aduana,
+    cvePedimento,
+    rfc
+  };
+}
+window.obtenerContextoMovimientoActivo = obtenerContextoMovimientoActivo;
+
+function _renderMovementContextBannerHtml(ctx, opts = {}) {
+  if (!ctx || !ctx.movement) return '';
+  const mv = ctx.movement;
+  const compact = Boolean(opts.compact);
+  const pillButtons = ctx.movements.map(m => {
+    const isAct = m.id === ctx.movementId;
+    const cls = isAct
+      ? 'bg-blue-600 text-white border-blue-600 shadow-sm'
+      : 'bg-white dark:bg-gray-900 text-slate-700 dark:text-gray-200 border-slate-300 dark:border-gray-600 hover:border-blue-500';
+    return `
+      <button type="button" onclick="seleccionarMovimientoTrabajo('${esc(m.id)}', { fromUser: true })"
+              class="px-3 py-1.5 rounded-xl border text-xs font-bold inline-flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap ${cls}"
+              title="${esc(m.title)}">
+        <span class="font-mono">${esc(m.shortLabel)}</span>
+        <span class="opacity-85 font-normal hidden sm:inline">(${esc(m.pedimento ? 'Ped. ' + m.pedimento : m.docIndices.length + ' docs')})</span>
+      </button>
+    `;
+  }).join('');
+
+  const metaBits = [
+    ctx.pedimento ? `Ped. ${ctx.pedimento}` : '',
+    ctx.cvePedimento ? `Clave ${ctx.cvePedimento}` : '',
+    ctx.rfc ? `RFC ${ctx.rfc}` : '',
+    mv.dateLabel || '',
+    mv.materialSummary || ''
+  ].filter(Boolean);
+
+  if (compact) {
+    return `
+      <div class="flex items-center gap-2 flex-wrap min-w-0">
+        <span class="px-2.5 py-1 rounded-full text-[11px] font-mono font-bold ${_movBadgeClasses(mv.color)} shrink-0">
+          Trabajando en ${esc(mv.shortLabel)}
+        </span>
+        <span class="text-xs text-slate-600 dark:text-gray-300 font-medium break-words">
+          ${esc(mv.title)}${metaBits.length > 0 ? ' · ' + esc(metaBits.slice(0, 3).join(' · ')) : ''}
+        </span>
+      </div>
+      <div class="flex flex-wrap items-center gap-1.5 shrink-0">${pillButtons}</div>
+    `;
+  }
+
+  return `
+    <div class="p-4 sm:p-5 rounded-2xl bg-gradient-to-r from-indigo-50 via-blue-50 to-sky-50 dark:from-indigo-950/40 dark:via-blue-950/35 dark:to-sky-950/35 border border-indigo-200 dark:border-indigo-800 flex flex-col lg:flex-row lg:items-center justify-between gap-3.5">
+      <div class="min-w-0 flex-1 space-y-1">
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="px-2.5 py-0.5 rounded-full text-[11px] font-mono font-bold ${_movBadgeClasses(mv.color)}">
+            Movimiento activo: ${esc(mv.shortLabel)}
+          </span>
+          <strong class="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-white break-words">
+            ${esc(opts.heading || mv.title)}
+          </strong>
+        </div>
+        <p class="text-[11px] sm:text-xs text-slate-600 dark:text-gray-300 break-words">
+          ${esc(opts.subtitle || 'Selecciona si deseas trabajar esta pantalla con el Movimiento 1, 2 u otro del lote.')}
+          ${metaBits.length > 0 ? ` <span class="font-mono font-semibold text-slate-800 dark:text-gray-100">· ${esc(metaBits.join(' · '))}</span>` : ''}
+        </p>
+      </div>
+      <div class="flex flex-wrap items-center gap-1.5 shrink-0">${pillButtons}</div>
+    </div>
+  `;
+}
+
+function renderBarrasContextoMovimiento() {
+  const ctx = obtenerContextoMovimientoActivo();
+  const barIds = ['wf-movement-context-bar', 'cove-movement-context-bar', 'sat-movement-context-bar', 'mve-movement-context-bar'];
+
+  if (!ctx || !ctx.movement) {
+    barIds.forEach(id => {
+      const el = document.getElementById(id);
+      if (el) {
+        el.innerHTML = '';
+        el.classList.add('hidden');
+      }
+    });
+    return;
+  }
+
+  const wfBar = document.getElementById('wf-movement-context-bar');
+  if (wfBar) {
+    if (ctx.isMultiMovement) {
+      wfBar.innerHTML = _renderMovementContextBannerHtml(ctx, { compact: true });
+      wfBar.classList.remove('hidden');
+    } else {
+      wfBar.innerHTML = '';
+      wfBar.classList.add('hidden');
+    }
+  }
+
+  const stepConfigs = [
+    {
+      id: 'cove-movement-context-bar',
+      heading: `${ctx.shortLabel} · Generador COVE VUCEM`,
+      subtitle: 'Los campos, mercancías y XML/PDF de esta pantalla corresponden únicamente al movimiento seleccionado.'
+    },
+    {
+      id: 'sat-movement-context-bar',
+      heading: `${ctx.shortLabel} · Auditoría y Cotejo SAT`,
+      subtitle: 'La validación 3-Vías (CSF, CFDI, COVE), UUID fiscal y el Dictamen PDF se generan para este movimiento.'
+    },
+    {
+      id: 'mve-movement-context-bar',
+      heading: `${ctx.shortLabel} · Manifestación de Valor (MVE E2)`,
+      subtitle: 'Los importes comerciales, incrementables y valor en aduana corresponden a este movimiento.'
+    }
+  ];
+
+  stepConfigs.forEach(cfg => {
+    const el = document.getElementById(cfg.id);
+    if (!el) return;
+    if (ctx.movements.length > 0) {
+      el.innerHTML = _renderMovementContextBannerHtml(ctx, cfg);
+      el.classList.remove('hidden');
+    } else {
+      el.innerHTML = '';
+      el.classList.add('hidden');
+    }
+  });
+}
+window.renderBarrasContextoMovimiento = renderBarrasContextoMovimiento;
+
+function seleccionarMovimientoTrabajo(movementId, options = {}) {
+  const graph = BACKEND_STATE.currentGraph;
+  const analysis = BACKEND_STATE.movementAnalysis || (graph ? analizarMovimientosYAnomalias(graph, { storeInState: false }) : null);
+  const movements = analysis?.movements || [];
+  const mv = movements.find(m => m.id === movementId);
+  if (!mv) return;
+
+  const prevId = BACKEND_STATE.activeWorkflowMovementId;
+  if (prevId && prevId !== mv.id && typeof APP_STATE !== 'undefined' && APP_STATE.cove) {
+    if (typeof readFormInputs === 'function') readFormInputs();
+    BACKEND_STATE.movementCoveDrafts[prevId] = JSON.parse(JSON.stringify(APP_STATE.cove));
+  }
+
+  BACKEND_STATE.activeWorkflowMovementId = mv.id;
+  if (graph) {
+    sincronizarModulosConBackend(graph, false, mv.id);
+    renderSemanticGraph4Columns(graph);
+    renderAuditorValidacionesEnComparator(graph);
+    renderBackendAnalysisDashboard(graph);
+  }
+  renderBarrasContextoMovimiento();
+
+  if (typeof window.renderWorkflowSummaryScreen === 'function') {
+    const secRes = document.getElementById('sec-resumen');
+    if (secRes && secRes.style.display !== 'none') window.renderWorkflowSummaryScreen();
+  }
+
+  if (options.fromUser) {
+    const stepId = window.WORKFLOW_STATE?.currentStepId || 'buzon';
+    if (typeof window.recordWorkflowAction === 'function') {
+      window.recordWorkflowAction(stepId, `Seleccionó ${mv.shortLabel} para trabajar`, `${mv.title}${mv.pedimento ? ' · Ped. ' + mv.pedimento : ''}`);
+    }
+    if (!options.silentToast && typeof showToast === 'function') {
+      showToast(`✓ Trabajando sobre ${mv.shortLabel}${mv.pedimento ? ' (Ped. ' + mv.pedimento + ')' : ''}`, 'info');
+    }
+  }
+}
+window.seleccionarMovimientoTrabajo = seleccionarMovimientoTrabajo;
+
+function trabajarMovimientoEnPaso(movementId, stepId = 'cove') {
+  seleccionarMovimientoTrabajo(movementId, { fromUser: true });
+  if (typeof navigate === 'function') {
+    navigate(stepId);
+  }
+}
+window.trabajarMovimientoEnPaso = trabajarMovimientoEnPaso;
+
+function guardarMveMovimientoActivo() {
+  if (typeof recalculateMveTotals === 'function') recalculateMveTotals();
+  const ctx = obtenerContextoMovimientoActivo();
+  const tag = ctx ? `${ctx.shortLabel}${ctx.pedimento ? ' · Ped. ' + ctx.pedimento : ''}` : 'Expediente actual';
+  if (ctx && typeof window.markMovementStepProgress === 'function') {
+    window.markMovementStepProgress(ctx.movementId, 'mve', 'MVE E2 guardada');
+  }
+  if (typeof window.markWorkflowStepCompleted === 'function') {
+    window.markWorkflowStepCompleted('mve', `MVE (${tag})`);
+  }
+  if (typeof window.recordWorkflowAction === 'function') {
+    window.recordWorkflowAction('mve', `Guardó cálculo MVE E2 (${tag})`, document.getElementById('mve-calc-aduana')?.textContent || '');
+  }
+  if (typeof showToast === 'function') {
+    showToast(`✓ MVE E2 guardada para ${tag}.`, 'success');
+  }
+}
+window.guardarMveMovimientoActivo = guardarMveMovimientoActivo;
+
+function renderSelectorCovesExpediente(ctxOpt = null) {
   const bar = document.getElementById('cove-expediente-selector-bar');
   const select = document.getElementById('cove-expediente-select');
   const countEl = document.getElementById('cove-expediente-count');
   const sourceEl = document.getElementById('cove-expediente-source');
   const meta = BACKEND_STATE.expedienteMeta;
-  const list = meta?.coveList || [];
+  const ctx = ctxOpt || obtenerContextoMovimientoActivo();
+  const scopedEntries = ctx
+    ? ctx.coveEntries
+    : (meta?.coveList || []).map((cove, idx) => ({ cove, globalIndex: idx }));
 
   if (!bar || !select) return;
-  if (list.length === 0) {
+  if (scopedEntries.length === 0) {
     bar.classList.add('hidden');
     select.innerHTML = '';
     if (countEl) countEl.textContent = '0';
@@ -1394,38 +3893,51 @@ function renderSelectorCovesExpediente() {
   }
 
   bar.classList.remove('hidden');
-  if (countEl) countEl.textContent = String(list.length);
-  if (sourceEl) sourceEl.textContent = meta.sourceLabel ? `· ${meta.sourceLabel}` : '';
+  if (countEl) countEl.textContent = String(scopedEntries.length);
+  if (sourceEl) {
+    const parts = [];
+    if (ctx?.shortLabel) parts.push(ctx.shortLabel);
+    if (meta?.sourceLabel) parts.push(meta.sourceLabel);
+    sourceEl.textContent = parts.length > 0 ? `· ${parts.join(' · ')}` : '';
+  }
 
-  select.innerHTML = list.map((cRec, idx) => {
+  select.innerHTML = scopedEntries.map((entry, localIdx) => {
+    const cRec = entry.cove;
+    const gIdx = entry.globalIndex;
     const totalUsd = (cRec.mercancias || []).reduce((acc, m) => acc + (Number(m.valorDolares || m.valorTotal) || 0), 0);
-    const labelFactura = cRec._coveFolio || cRec.numeroFacturaOriginal || `COVE #${idx + 1}`;
+    const labelFactura = cRec._coveFolio || cRec.numeroFacturaOriginal || `COVE #${localIdx + 1}`;
     const shortId = labelFactura.length > 22 ? `${labelFactura.slice(0, 12)}...${labelFactura.slice(-6)}` : labelFactura;
     const mon = cRec.tipoMoneda || 'USD';
     const usdTxt = totalUsd > 0 ? ` · ${mon} ${totalUsd.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : '';
     const dateTxt = cRec.fechaExpedicion ? ` · ${cRec.fechaExpedicion}` : '';
-    return `<option value="${idx}" ${idx === (meta.selectedIndex || 0) ? 'selected' : ''}>#${idx + 1} · ${esc(shortId)}${esc(usdTxt)}${esc(dateTxt)}</option>`;
+    return `<option value="${gIdx}" ${gIdx === (meta?.selectedIndex || 0) ? 'selected' : ''}>#${localIdx + 1} · ${esc(shortId)}${esc(usdTxt)}${esc(dateTxt)}</option>`;
   }).join('');
 }
 
-function seleccionarCoveDeExpediente(indexRaw) {
+function seleccionarCoveDeExpediente(indexRaw, ctxOpt = null) {
   const meta = BACKEND_STATE.expedienteMeta;
   const list = meta?.coveList || [];
   const idx = Number(indexRaw);
   if (!Number.isInteger(idx) || idx < 0 || idx >= list.length) return;
 
   meta.selectedIndex = idx;
+  const ctx = ctxOpt || obtenerContextoMovimientoActivo();
   const chosen = JSON.parse(JSON.stringify(list[idx]));
-  const satMatch = chosen._satCfdi || meta.satCfdiByUuid?.[String(chosen.numeroFacturaOriginal || '').toUpperCase()] || null;
+  const satMatch = chosen._satCfdi || meta.satCfdiByUuid?.[String(chosen.numeroFacturaOriginal || '').toUpperCase()] || ctx?.defaultSatCfdi || null;
   delete chosen._satCfdi;
   delete chosen._coveFolio;
+  delete chosen._sourceRelPath;
+  delete chosen._sourceName;
+  delete chosen._sourceSha256;
+  delete chosen._sourceZip;
+  delete chosen._pedimentoHint;
   const sourceLbl = chosen._sourceLabel || meta.fechaFuente || meta.sourceLabel || '';
   delete chosen._sourceLabel;
 
   if (typeof APP_STATE !== 'undefined') {
     APP_STATE.cove = chosen;
-    if (APP_STATE.satValidation && satMatch) {
-      APP_STATE.satValidation.cfdi = satMatch;
+    if (APP_STATE.satValidation) {
+      APP_STATE.satValidation.cfdi = satMatch || null;
     }
   }
 
@@ -1433,6 +3945,8 @@ function seleccionarCoveDeExpediente(indexRaw) {
   if (elFechaSrc) elFechaSrc.textContent = chosen.fechaExpedicion && sourceLbl ? `(${sourceLbl})` : '';
 
   if (typeof populateFormInputs === 'function') populateFormInputs();
+  if (typeof renderItemsTable === 'function') renderItemsTable();
+  if (typeof updateLiveSummary === 'function') updateLiveSummary();
   if (typeof updateSatKpiCards === 'function') updateSatKpiCards();
   if (typeof updateSatComparatorTable === 'function') updateSatComparatorTable();
 
@@ -1443,13 +3957,31 @@ window.seleccionarCoveDeExpediente = seleccionarCoveDeExpediente;
 
 async function procesarArchivosEnBackendReal(fileListOrArray) {
   const rawFiles = Array.from(fileListOrArray || []);
-  const files = rawFiles.filter((f) => !esArchivoSistemaOBasura(f, f._relativePath || f.webkitRelativePath || f.name));
+  const candidateFiles = rawFiles.filter(
+    (f) => !esBasuraSistemaOperativo(f, f._relativePath || f.webkitRelativePath || f.name)
+  );
+  if (candidateFiles.length === 0) {
+    showToast('No se encontraron archivos válidos en la carpeta o selección (solo ocultos o de sistema).', 'error');
+    return;
+  }
+
+  const zeroByteList = candidateFiles
+    .filter((f) => (Number(f.size) || 0) === 0)
+    .map((f) => ({
+      archivo_original: f.name,
+      ruta_interna_origen: f._relativePath || f.webkitRelativePath || f.name,
+      peso_kb: 0,
+      reason: 'Archivo vacío (0 bytes) o dañado',
+      code: 'ARCHIVO_DANADO'
+    }));
+  const files = candidateFiles.filter((f) => (Number(f.size) || 0) > 0);
   if (files.length === 0) {
-    showToast('No se encontraron archivos aduanales válidos en la carpeta o selección (solo ocultos o vacíos).', 'error');
+    showToast(`Todos los archivos seleccionados (${zeroByteList.length}) están vacíos (0 bytes) o dañados.`, 'error');
     return;
   }
 
   limpiarExpedienteActual(true);
+  BACKEND_STATE.localZeroByteFiles = zeroByteList;
 
   const spinner = document.getElementById('master-processing-spinner');
   const statusTxt = document.getElementById('master-processing-status');
@@ -1459,7 +3991,7 @@ async function procesarArchivosEnBackendReal(fileListOrArray) {
   }
 
   try {
-    // Inspeccionar localmente XMLs, SAAI M3, PDFs y archivos dentro de ZIP para obtener fecha y metadatos
+    // Inspeccionar localmente XMLs, SAAI M3, PDFs y archivos dentro de ZIP para obtener fecha, movimientos y anomalías
     BACKEND_STATE.expedienteMeta = await inspeccionarArchivosExpedienteLocal(files);
 
     const payloadFiles = await empaquetarCarpetaComoZipSiAplica(files);
@@ -1477,15 +4009,22 @@ async function procesarArchivosEnBackendReal(fileListOrArray) {
     if (spinner) spinner.classList.add('hidden');
     const docsLen = graphResponse.estructura_ordenada?.length || 0;
     const pedNum = graphResponse.identidad?.numero_pedimento || 'Sin pedimento';
+    const movStats = BACKEND_STATE.movementAnalysis?.stats || {};
+    const movSummary = movStats.totalMovements > 1 ? ` · ${movStats.totalMovements} movimientos` : '';
+    const badSummary = movStats.badDocsCount > 0 ? ` · ${movStats.badDocsCount} en rojo` : '';
     if (typeof window.markWorkflowStepCompleted === 'function') {
-      window.markWorkflowStepCompleted('buzon', `${docsLen} docs · Ped. ${pedNum}`);
+      window.markWorkflowStepCompleted('buzon', `${docsLen} docs${movSummary}${badSummary} · Ped. ${pedNum}`);
     }
     if (typeof window.recordWorkflowAction === 'function') {
-      window.recordWorkflowAction('buzon', 'Procesó y clasificó expediente con IA', `Expediente #${graphResponse.expediente_db_id || graphResponse.batchId} · ${docsLen} documentos · Pedimento ${pedNum}`);
+      window.recordWorkflowAction(
+        'buzon',
+        'Procesó y clasificó expediente con IA',
+        `Expediente #${graphResponse.expediente_db_id || graphResponse.batchId} · ${docsLen} documentos${movSummary}${badSummary} · Pedimento ${pedNum}`
+      );
     }
     showToast(
-      `✓ Carpeta/Expediente #${graphResponse.expediente_db_id || graphResponse.batchId} auditado (${graphResponse.nodes?.length || 0} nodos, ${docsLen} documentos clasificados).`,
-      'success'
+      `✓ Expediente #${graphResponse.expediente_db_id || graphResponse.batchId} auditado (${docsLen} docs, ${movStats.totalMovements || 1} mov.${movStats.badDocsCount ? `, ${movStats.badDocsCount} en rojo` : ''}).`,
+      movStats.badDocsCount > 0 ? 'warning' : 'success'
     );
   } catch (err) {
     if (spinner) spinner.classList.add('hidden');
@@ -1505,6 +4044,9 @@ function aplicarCustomsGraphResponse(data) {
     BACKEND_STATE.currentExpedienteId = data.expediente_db_id;
   }
 
+  // 0. Identificar movimientos y marcar archivos con error o que no pertenecen
+  analizarMovimientosYAnomalias(data);
+
   // 1. Renderizar Dashboard Completo del Backend en Buzón Ingesta
   renderBackendAnalysisDashboard(data);
 
@@ -1521,7 +4063,7 @@ function aplicarCustomsGraphResponse(data) {
   renderAuditorValidacionesEnComparator(data);
 }
 
-function sincronizarModulosConBackend(data, notify = false) {
+function sincronizarModulosConBackend(data, notify = false, movementIdOpt = null) {
   if (!data) return;
 
   const setIfPositive = (id, val) => {
@@ -1531,7 +4073,8 @@ function sincronizarModulosConBackend(data, notify = false) {
     el.value = num > 0 ? String(num) : '';
   };
 
-  const calc = data.calculo_aduanal || null;
+  const ctx = obtenerContextoMovimientoActivo(movementIdOpt);
+  const calc = ctx ? ctx.calcScoped : (data.calculo_aduanal || null);
   if (calc) {
     setIfPositive('mve-pagado', calc.valorComercialMxn);
     setIfPositive('mve-por-pagar', 0);
@@ -1551,12 +4094,45 @@ function sincronizarModulosConBackend(data, notify = false) {
 
   const id = data.identidad || {};
   const expMeta = BACKEND_STATE.expedienteMeta || {};
+  const activePed = ctx ? ctx.pedimento : (id.numero_pedimento && id.numero_pedimento !== 'SIN_PEDIMENTO' ? id.numero_pedimento : '');
+  const activePatente = ctx ? ctx.patente : (id.patente && id.patente !== 'DESC' ? id.patente : '');
+  const activeAduana = ctx ? ctx.aduana : (id.aduana && id.aduana !== 'DESC' ? id.aduana : '');
+  const activeCve = ctx ? ctx.cvePedimento : (id.cve_pedimento && id.cve_pedimento !== 'DESC' ? id.cve_pedimento : (calc?.cvePedimento || ''));
+  const activeRfc = ctx ? ctx.rfc : (id.rfc && id.rfc !== 'SIN_RFC' && id.rfc !== 'DESC' ? id.rfc : '');
+
   if (APP_STATE?.cove) {
-    if (Array.isArray(expMeta.coveList) && expMeta.coveList.length > 0) {
-      renderSelectorCovesExpediente();
-      seleccionarCoveDeExpediente(expMeta.selectedIndex || 0);
+    const scopedEntries = ctx ? ctx.coveEntries : (expMeta.coveList || []).map((cove, idx) => ({ cove, globalIndex: idx }));
+    if (scopedEntries.length > 0) {
+      const stillInScope = scopedEntries.some(en => en.globalIndex === (expMeta.selectedIndex || 0));
+      const targetIdx = stillInScope ? (expMeta.selectedIndex || 0) : scopedEntries[0].globalIndex;
+      renderSelectorCovesExpediente(ctx);
+      seleccionarCoveDeExpediente(targetIdx, ctx);
     } else {
-      renderSelectorCovesExpediente();
+      renderSelectorCovesExpediente(ctx);
+      const savedDraft = ctx && BACKEND_STATE.movementCoveDrafts?.[ctx.movementId];
+      const freshCove = savedDraft
+        ? JSON.parse(JSON.stringify(savedDraft))
+        : (typeof _createBlankCoveRecord === 'function' ? _createBlankCoveRecord() : {
+            tipoOperacion: 'TOCE.IMP',
+            tipoFigura: '1',
+            numeroFacturaOriginal: '',
+            fechaExpedicion: '',
+            tipoMoneda: '',
+            tipoCambio: '',
+            correoElectronico: '',
+            observaciones: '',
+            rfcConsulta: [],
+            patenteAduanal: [],
+            factura: { subdivision: '0', certificadoOrigen: '0', numeroExportadorAutorizado: '' },
+            emisor: { tipoIdentificador: '0', identificacion: '', nombre: '', apellidoPaterno: '', apellidoMaterno: '', domicilio: { calle: '', numeroExterior: '', numeroInterior: '', colonia: '', localidad: '', municipio: '', entidadFederativa: '', pais: '', codigoPostal: '' } },
+            destinatario: { tipoIdentificador: '1', identificacion: '', nombre: '', apellidoPaterno: '', apellidoMaterno: '', domicilio: { calle: '', numeroExterior: '', numeroInterior: '', colonia: '', localidad: '', municipio: '', entidadFederativa: '', pais: '', codigoPostal: '' } },
+            mercancias: []
+          });
+      APP_STATE.cove = freshCove;
+      if (APP_STATE.satValidation) {
+        APP_STATE.satValidation.cfdi = ctx?.defaultSatCfdi || null;
+      }
+
       if (calc) {
         APP_STATE.cove.tipoCambio = Number(calc.tipoCambio) > 0 ? Number(calc.tipoCambio) : '';
         if (!APP_STATE.cove.tipoMoneda && Array.isArray(calc.monedasDetectadas) && calc.monedasDetectadas.length > 0) {
@@ -1566,32 +4142,32 @@ function sincronizarModulosConBackend(data, notify = false) {
         APP_STATE.cove.tipoFigura = APP_STATE.cove.tipoOperacion === 'TOCE.EXP' ? '4' : '1';
       }
 
-      // Resolver fecha real del expediente con prioridad estricta (XML -> M3/PDF/archivo -> grafo -> registro SQLite)
-      let fechaFinal = normalizarFechaIso(APP_STATE.cove.fechaExpedicion);
-      let fechaFuente = fechaFinal ? 'XML COVE / CFDI' : '';
+      // Resolver fecha del movimiento activo con prioridad estricta (movimiento -> meta -> docs -> grafo)
+      const mvDates = ctx?.movement?.dates ? Array.from(ctx.movement.dates) : [];
+      let fechaFinal = normalizarFechaIso(APP_STATE.cove.fechaExpedicion) || normalizarFechaIso(mvDates[0]);
+      let fechaFuente = fechaFinal ? (ctx?.shortLabel ? `Documentos ${ctx.shortLabel}` : 'XML COVE / CFDI') : '';
 
-      if (!fechaFinal && expMeta.fechaExpedicion) {
+      if (!fechaFinal && (!ctx || !ctx.isMultiMovement) && expMeta.fechaExpedicion) {
         fechaFinal = normalizarFechaIso(expMeta.fechaExpedicion);
         fechaFuente = expMeta.fechaFuente || 'Expediente';
       }
 
       if (!fechaFinal) {
+        const docsToCheck = ctx ? ctx.docs : (data.estructura_ordenada || []);
         const candidates = [data.batchName];
-        (data.estructura_ordenada || []).forEach(doc => {
+        docsToCheck.forEach(doc => {
           candidates.push(doc.archivo_original, doc.ruta_interna_origen);
         });
-        (data.nodes || []).forEach(n => {
+        (ctx ? ctx.graphNodes : (data.nodes || [])).forEach(n => {
           candidates.push(n.folio);
-          if (n.attributes) {
-            Object.values(n.attributes).forEach(v => candidates.push(v));
-          }
+          if (n.attributes) Object.values(n.attributes).forEach(v => candidates.push(v));
           (n.summaryMetrics || []).forEach(m => candidates.push(m.value));
         });
         for (const cand of candidates) {
           const norm = extraerFechaDeTexto(cand) || extraerFechaDeNombreArchivo(cand);
           if (norm) {
             fechaFinal = norm;
-            fechaFuente = 'Metadatos del grafo';
+            fechaFuente = 'Metadatos del movimiento';
             break;
           }
         }
@@ -1607,29 +4183,31 @@ function sincronizarModulosConBackend(data, notify = false) {
       if (elFechaSrc) elFechaSrc.textContent = fechaFinal && fechaFuente ? `(${fechaFuente})` : '';
 
       const isExpo = APP_STATE.cove.tipoOperacion === 'TOCE.EXP';
-      if (id.rfc && id.rfc !== 'SIN_RFC' && id.rfc !== 'DESC') {
+      if (activeRfc) {
         if (isExpo) {
           if (!APP_STATE.cove.emisor.identificacion) {
             APP_STATE.cove.emisor.tipoIdentificador = '1';
-            APP_STATE.cove.emisor.identificacion = id.rfc;
+            APP_STATE.cove.emisor.identificacion = activeRfc;
           }
         } else if (!APP_STATE.cove.destinatario.identificacion) {
           APP_STATE.cove.destinatario.tipoIdentificador = '1';
-          APP_STATE.cove.destinatario.identificacion = id.rfc;
+          APP_STATE.cove.destinatario.identificacion = activeRfc;
         }
       }
-      if (id.patente && id.patente !== 'DESC' && (!APP_STATE.cove.patenteAduanal || APP_STATE.cove.patenteAduanal.length === 0)) {
-        APP_STATE.cove.patenteAduanal = [id.patente];
+      if (activePatente && (!APP_STATE.cove.patenteAduanal || APP_STATE.cove.patenteAduanal.length === 0)) {
+        APP_STATE.cove.patenteAduanal = [activePatente];
       }
-      if (!APP_STATE.cove.numeroFacturaOriginal && id.numero_pedimento && id.numero_pedimento !== 'SIN_PEDIMENTO') {
-        APP_STATE.cove.numeroFacturaOriginal = `PED-${id.numero_pedimento}`;
+      if (!APP_STATE.cove.numeroFacturaOriginal && activePed) {
+        const firstInv = ctx?.movement?.invoiceRefs ? Array.from(ctx.movement.invoiceRefs)[0] : '';
+        APP_STATE.cove.numeroFacturaOriginal = firstInv || `PED-${activePed}`;
       }
       const valUsd = Number(calc?.valorFacturasUsd || calc?.valorPartidasUsd || 0);
-      if ((!APP_STATE.cove.mercancias || APP_STATE.cove.mercancias.length === 0) && valUsd > 0) {
+      if ((!APP_STATE.cove.mercancias || APP_STATE.cove.mercancias.length === 0) && (valUsd > 0 || ctx?.movement?.materialSummary)) {
         const mon = APP_STATE.cove.tipoMoneda || 'USD';
         if (!APP_STATE.cove.tipoMoneda) APP_STATE.cove.tipoMoneda = mon;
+        const matLabel = ctx?.movement?.materialSummary ? ` (${ctx.movement.materialSummary})` : '';
         APP_STATE.cove.mercancias = [{
-          descripcionGenerica: `OPERACION ${id.cve_pedimento || 'ADUANAL'} · PEDIMENTO ${id.numero_pedimento || ''}`.trim(),
+          descripcionGenerica: `OPERACION ${activeCve || 'ADUANAL'} · PEDIMENTO ${activePed || ''}${matLabel}`.trim(),
           claveUnidadMedida: '06',
           tipoMoneda: mon,
           cantidad: '1',
@@ -1647,12 +4225,13 @@ function sincronizarModulosConBackend(data, notify = false) {
     }
   }
 
-  // Actualizar métricas reales de COVE, eDoc y Linaje (dejando '—' donde no haya cantidad)
+  // Actualizar métricas reales de COVE, eDoc y Linaje (aisladas al movimiento activo)
   const score = extraerScoreAuditoria(data);
+  const docsCountScoped = ctx ? ctx.docs.length : (data.estructura_ordenada || []).length;
   const elOcrPct = document.getElementById('summary-ocr-pct');
   const elOcrDet = document.getElementById('summary-ocr-detail');
   if (elOcrPct) elOcrPct.textContent = score !== null ? `${score}%` : '—';
-  if (elOcrDet) elOcrDet.textContent = score !== null ? `${(data.estructura_ordenada || []).length} archivo(s) auditados` : 'Sin documento cargado';
+  if (elOcrDet) elOcrDet.textContent = score !== null ? `${docsCountScoped} archivo(s) (${ctx?.shortLabel || 'Lote'})` : 'Sin documento cargado';
 
   const elMulta = document.getElementById('summary-multa-riesgo');
   const elMultaDet = document.getElementById('summary-multa-detail');
@@ -1661,10 +4240,10 @@ function sincronizarModulosConBackend(data, notify = false) {
   if (elMultaDet) elMultaDet.textContent = multa > 0 ? 'Discrepancia por corregir' : (calc ? 'Sin exposición detectada' : 'Sin documento cargado');
 
   const elUsdSt = document.getElementById('summary-usd-status');
-  if (elUsdSt) elUsdSt.textContent = calc?.estadoAritmetico || 'Expediente cargado';
+  if (elUsdSt) elUsdSt.textContent = calc?.estadoAritmetico || (ctx?.shortLabel ? `${ctx.shortLabel} activo` : 'Expediente cargado');
 
   const elEdocRfc = document.getElementById('edoc-rfc-firmante');
-  if (elEdocRfc) elEdocRfc.value = (id.rfc && id.rfc !== 'SIN_RFC' && id.rfc !== 'DESC') ? id.rfc : '';
+  if (elEdocRfc) elEdocRfc.value = activeRfc || '';
 
   const elLin1 = document.getElementById('lineage-step1-meta');
   const elLin2 = document.getElementById('lineage-step2-meta');
@@ -1672,19 +4251,123 @@ function sincronizarModulosConBackend(data, notify = false) {
   const valUsdMeta = Number(calc?.valorFacturasUsd || calc?.valorPartidasUsd || 0);
   if (elLin1) elLin1.textContent = APP_STATE?.cove?.numeroFacturaOriginal || data.batchName || '—';
   if (elLin2) elLin2.textContent = valUsdMeta > 0 ? `${calc?.totalPartidas551 || 1} Partida(s) · USD ${valUsdMeta.toLocaleString('en-US', { minimumFractionDigits: 2 })}` : '—';
-  if (elLin3) elLin3.textContent = (id.numero_pedimento && id.numero_pedimento !== 'SIN_PEDIMENTO')
-    ? `Ped. ${id.numero_pedimento} · Pat. ${id.patente || '—'} · Ad. ${id.aduana || '—'}`
+  if (elLin3) elLin3.textContent = activePed
+    ? `${ctx?.shortLabel ? ctx.shortLabel + ' · ' : ''}Ped. ${activePed} · Pat. ${activePatente || '—'} · Ad. ${activeAduana || '—'}`
     : '—';
 
+  renderBarrasContextoMovimiento();
+
   if (notify) {
-    showToast('⚡ Datos reales del expediente auditado sincronizados en COVE, Auditoría, MVE E2 y Grafo.', 'success');
+    showToast(`⚡ Datos reales (${ctx?.shortLabel || 'Expediente'}) sincronizados en COVE, Auditoría SAT, MVE E2 y Grafo.`, 'success');
   }
+}
+
+function _movBadgeClasses(color) {
+  const map = {
+    sky: 'bg-sky-100 text-sky-800 dark:bg-sky-900/50 dark:text-sky-300 border border-sky-300 dark:border-sky-700',
+    indigo: 'bg-indigo-100 text-indigo-800 dark:bg-indigo-900/50 dark:text-indigo-300 border border-indigo-300 dark:border-indigo-700',
+    emerald: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/50 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-700',
+    violet: 'bg-violet-100 text-violet-800 dark:bg-violet-900/50 dark:text-violet-300 border border-violet-300 dark:border-violet-700',
+    amber: 'bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-300 border border-amber-300 dark:border-amber-700',
+    teal: 'bg-teal-100 text-teal-800 dark:bg-teal-900/50 dark:text-teal-300 border border-teal-300 dark:border-teal-700',
+    rose: 'bg-rose-600 text-white border border-rose-700'
+  };
+  return map[color] || map.sky;
+}
+
+function renderBuzonMovementTabs(analysis) {
+  const tabsEl = document.getElementById('buzon-movement-tabs');
+  if (!tabsEl) return;
+  if (!analysis || !analysis.stats || analysis.stats.totalFilesEvaluated === 0) {
+    tabsEl.innerHTML = '';
+    tabsEl.classList.add('hidden');
+    return;
+  }
+
+  const active = BACKEND_STATE.activeMovementFilter || 'ALL';
+  const movements = analysis.movements || [];
+  const badCount = analysis.stats.badDocsCount || 0;
+  const totalEvaluated = analysis.stats.totalFilesEvaluated || 0;
+
+  const tabBtn = (filterId, label, count, extraCls = '') => {
+    const isSel = active === filterId;
+    const baseCls = isSel
+      ? (filterId === 'ANOMALIES'
+        ? 'bg-rose-600 text-white border-rose-700 shadow-sm'
+        : 'bg-blue-600 text-white border-blue-700 shadow-sm')
+      : (extraCls || 'bg-slate-100 hover:bg-slate-200 dark:bg-gray-800 dark:hover:bg-gray-700 text-slate-700 dark:text-gray-200 border-slate-200 dark:border-gray-700');
+    return `
+      <button type="button" onclick="seleccionarFiltroMovimientoBuzon('${esc(filterId)}')" class="px-3.5 py-2 rounded-xl border text-xs font-bold inline-flex items-center gap-2 transition-all cursor-pointer">
+        <span>${label}</span>
+        <span class="px-2 py-0.5 rounded-full text-[10px] font-mono ${isSel ? 'bg-white/20 text-white' : 'bg-white dark:bg-gray-900/80 text-slate-700 dark:text-gray-200'}">${count}</span>
+      </button>
+    `.replace('class="px-3.5 py-2', `class="${baseCls} px-3.5 py-2`);
+  };
+
+  tabsEl.classList.remove('hidden');
+  tabsEl.innerHTML = `
+    <div class="p-4 rounded-2xl bg-slate-50/90 dark:bg-gray-900/60 border border-slate-200 dark:border-gray-700 space-y-2.5">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <span class="text-xs font-extrabold uppercase tracking-wider text-slate-600 dark:text-gray-300 flex items-center gap-2">
+          <i class="fa-solid fa-code-branch text-blue-600"></i>
+          <span>Separar y filtrar por Movimiento (${movements.length} detectado${movements.length === 1 ? '' : 's'})</span>
+        </span>
+        <span class="text-[11px] text-slate-500 dark:text-gray-400">
+          Nivel 1 del .ZIP separado por movimiento · Nivel 2 carpetas normativas
+        </span>
+      </div>
+      <div class="flex flex-wrap items-center gap-2">
+        ${tabBtn('ALL', 'Todos los archivos', totalEvaluated)}
+        ${movements.map(mv => tabBtn(mv.id, `${esc(mv.shortLabel)}${mv.pedimento ? ' · Ped. ' + esc(mv.pedimento) : ''}`, mv.docIndices.length)).join('')}
+        ${tabBtn(
+          'ANOMALIES',
+          '<i class="fa-solid fa-triangle-exclamation"></i> En rojo / No pertenecen',
+          badCount,
+          badCount > 0
+            ? 'bg-rose-100 hover:bg-rose-200 text-rose-800 border-rose-400 dark:bg-rose-950/60 dark:text-rose-200 dark:border-rose-700'
+            : 'bg-slate-100 text-slate-500 border-slate-200 dark:bg-gray-800 dark:text-gray-400 dark:border-gray-700'
+        )}
+      </div>
+    </div>
+  `;
 }
 
 function renderDocumentosClasificadosEnBuzon(data) {
   const estructura = data.estructura_ordenada || [];
   const nodes = data.nodes || [];
   const phantomNodes = nodes.filter(n => n.format === 'FALTANTE' || n.status === 'danger');
+  const analysis = BACKEND_STATE.movementAnalysis || analizarMovimientosYAnomalias(data);
+  const docMetaByIndex = analysis?.docMetaByIndex || {};
+  const zeroDocs = (analysis?.docMetaList || []).filter(m => m.isLocalOnly);
+  const movements = analysis?.movements || [];
+  const activeFilter = BACKEND_STATE.activeMovementFilter || 'ALL';
+
+  renderBuzonMovementTabs(analysis);
+
+  const isDocVisible = (metaItem) => {
+    if (activeFilter === 'ALL') return true;
+    if (activeFilter === 'ANOMALIES') return Boolean(metaItem?.isBad);
+    return !metaItem?.isBad && metaItem?.movementId === activeFilter;
+  };
+
+  const indexedDocs = estructura.map((doc, idx) => ({
+    doc,
+    idx,
+    metaItem: docMetaByIndex[idx] || {
+      docKey: `${doc.index ?? idx}::${doc.archivo_original || ''}`,
+      docIndex: idx,
+      movementId: movements[0]?.id || 'MOV_1',
+      movementLabel: movements[0]?.shortLabel || 'MOV 01',
+      movementColor: movements[0]?.color || 'sky',
+      isBad: false,
+      badgeLabel: '',
+      reasons: [],
+      zipPathByMovement: doc.ruta_destino_zip || `${doc.carpeta_normativa}/${doc.nombre_estandarizado}`
+    }
+  }));
+
+  const visibleDocs = indexedDocs.filter(item => isDocVisible(item.metaItem));
+  const visibleZeroDocs = (activeFilter === 'ALL' || activeFilter === 'ANOMALIES') ? zeroDocs : [];
 
   // Actualizar bloque de reporte ZIP/lote si existen archivos procesados
   const zipReport = document.getElementById('zip-extraction-report');
@@ -1693,82 +4376,156 @@ function renderDocumentosClasificadosEnBuzon(data) {
   const zipSize = document.getElementById('zip-report-size');
   const zipList = document.getElementById('zip-extracted-files-list');
 
-  if (zipReport && estructura.length > 0) {
+  if (zipReport && (estructura.length > 0 || zeroDocs.length > 0)) {
     const totalKb = estructura.reduce((acc, d) => acc + (Number(d.peso_kb) || 0), 0);
     if (zipFilename) zipFilename.textContent = data.batchName || `Expediente #${data.expediente_db_id || ''}`;
-    if (zipCount) zipCount.textContent = String(estructura.length);
+    if (zipCount) zipCount.textContent = String(visibleDocs.length + visibleZeroDocs.length);
     if (zipSize) zipSize.textContent = `${totalKb.toFixed(1)} KB`;
     if (zipList) {
-      zipList.innerHTML = estructura.map((doc, idx) => `
-        <div class="flex flex-col sm:flex-row sm:items-center justify-between p-3.5 rounded-xl bg-white dark:bg-gray-800/80 border border-amber-200/60 dark:border-amber-800/40 gap-3 min-w-0">
-          <div class="flex items-start gap-3 min-w-0 flex-1">
-            <div class="w-8 h-8 rounded-lg bg-sky-50 dark:bg-sky-900/30 text-sky-600 dark:text-sky-400 flex items-center justify-center text-sm shrink-0 mt-0.5">
-              <i class="fa-solid fa-file-lines"></i>
+      const listHtml = [
+        ...visibleDocs.map(({ doc, idx, metaItem }) => {
+          const isBad = Boolean(metaItem.isBad);
+          const rowBorder = isBad
+            ? 'bg-rose-50/90 dark:bg-rose-950/40 border-2 border-rose-500'
+            : 'bg-white dark:bg-gray-800/80 border border-amber-200/60 dark:border-amber-800/40';
+          const iconBox = isBad
+            ? 'bg-rose-100 dark:bg-rose-900/50 text-rose-600 dark:text-rose-300'
+            : 'bg-sky-50 dark:bg-sky-900/30 text-sky-600 dark:text-sky-400';
+
+          return `
+            <div class="flex flex-col sm:flex-row sm:items-center justify-between p-3.5 rounded-xl ${rowBorder} gap-3 min-w-0">
+              <div class="flex items-start gap-3 min-w-0 flex-1">
+                <div class="w-8 h-8 rounded-lg ${iconBox} flex items-center justify-center text-sm shrink-0 mt-0.5">
+                  <i class="fa-solid ${isBad ? 'fa-triangle-exclamation' : 'fa-file-lines'}"></i>
+                </div>
+                <div class="min-w-0 flex-1">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span class="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold ${_movBadgeClasses(metaItem.movementColor)}">${esc(metaItem.movementLabel)}</span>
+                    ${isBad ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-600 text-white">${esc(metaItem.badgeLabel || 'NO PERTENECE')}</span>` : ''}
+                    ${metaItem.detectedDate ? `<span class="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-gray-700 text-slate-700 dark:text-gray-200 font-mono text-[10px]"><i class="fa-regular fa-calendar mr-1"></i>${esc(metaItem.detectedDate)}</span>` : ''}
+                    ${metaItem.materialPreview ? `<span class="px-1.5 py-0.5 rounded bg-amber-100/80 dark:bg-amber-900/40 text-amber-800 dark:text-amber-200 font-mono text-[10px]">${esc(metaItem.materialPreview)}</span>` : ''}
+                  </div>
+                  <span class="text-xs font-bold ${isBad ? 'text-rose-900 dark:text-rose-100' : 'text-gray-900 dark:text-white'} break-all leading-snug font-mono block mt-1">${esc(doc.ruta_interna_origen || doc.archivo_original)}</span>
+                  <span class="text-[11px] ${isBad ? 'text-rose-700 dark:text-rose-300 font-semibold' : 'text-gray-500 dark:text-gray-400 font-medium'} break-words leading-snug block mt-0.5">
+                    ${isBad ? esc((metaItem.reasons || []).map(r => r.text || r).join(' · ')) : `${esc(doc.nombre_amigable)} · ${esc(metaItem.matchSummary || doc.clase_documento)}`}
+                  </span>
+                </div>
+              </div>
+              <div class="flex items-center flex-wrap gap-2 shrink-0 max-w-full text-xs">
+                <span class="text-gray-400 font-mono text-[11px] whitespace-nowrap">${Number(doc.peso_kb || 0).toFixed(1)} KB</span>
+                <span class="px-2 py-0.5 rounded text-[10px] font-semibold ${isBad ? 'bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-200 border border-rose-300 dark:border-rose-700' : 'bg-sky-50 text-sky-700 dark:bg-sky-950 dark:text-sky-300 border border-sky-200 dark:border-sky-800'} font-mono break-all" title="${esc(metaItem.zipPathByMovement)}">
+                  ${esc(metaItem.zipPathByMovement)}
+                </span>
+                <button type="button" onclick="abrirArchivoExpediente(${idx}, '${esc(metaItem.movementId)}')" class="px-2.5 py-1 rounded-lg ${isBad ? 'bg-rose-600 hover:bg-rose-700' : 'bg-blue-600 hover:bg-blue-700'} text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap">
+                  <i class="fa-solid fa-eye"></i>
+                  <span>Abrir</span>
+                </button>
+              </div>
             </div>
-            <div class="min-w-0 flex-1">
-              <span class="text-xs font-bold text-gray-900 dark:text-white break-all leading-snug font-mono block">${esc(doc.ruta_interna_origen || doc.archivo_original)}</span>
-              <span class="text-[11px] text-gray-500 dark:text-gray-400 font-medium break-words leading-snug block mt-0.5">${esc(doc.nombre_amigable)} (${esc(doc.clase_documento)})</span>
+          `;
+        }),
+        ...visibleZeroDocs.map(zm => `
+          <div class="flex flex-col sm:flex-row sm:items-center justify-between p-3.5 rounded-xl bg-rose-50/90 dark:bg-rose-950/40 border-2 border-rose-500 gap-3 min-w-0">
+            <div class="flex items-start gap-3 min-w-0 flex-1">
+              <div class="w-8 h-8 rounded-lg bg-rose-100 dark:bg-rose-900/50 text-rose-600 dark:text-rose-300 flex items-center justify-center text-sm shrink-0 mt-0.5">
+                <i class="fa-solid fa-triangle-exclamation"></i>
+              </div>
+              <div class="min-w-0 flex-1">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-rose-600 text-white">${esc(zm.badgeLabel)}</span>
+                </div>
+                <span class="text-xs font-bold text-rose-900 dark:text-rose-100 break-all leading-snug font-mono block mt-1">${esc(zm.archivo_original)}</span>
+                <span class="text-[11px] text-rose-700 dark:text-rose-300 font-semibold break-words leading-snug block mt-0.5">${esc((zm.reasons || []).map(r => r.text || r).join(' · '))}</span>
+              </div>
             </div>
+            <span class="text-rose-700 dark:text-rose-300 font-mono text-[11px] font-bold whitespace-nowrap">0.0 KB</span>
           </div>
-          <div class="flex items-center flex-wrap gap-2 shrink-0 max-w-full text-xs">
-            <span class="text-gray-400 font-mono text-[11px] whitespace-nowrap">${Number(doc.peso_kb || 0).toFixed(1)} KB</span>
-            <span class="px-2 py-0.5 rounded text-[10px] font-semibold bg-sky-50 text-sky-700 dark:bg-sky-950 dark:text-sky-300 border border-sky-200 dark:border-sky-800 font-mono break-all">
-              ${esc(doc.carpeta_normativa)}
-            </span>
-            <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300 whitespace-nowrap">
-              ${Number(doc.confianza_pct || 100).toFixed(1)}%
-            </span>
-            <button type="button" onclick="abrirArchivoExpediente(${idx})" class="px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap">
-              <i class="fa-solid fa-eye"></i>
-              <span>Abrir</span>
-            </button>
-          </div>
-        </div>
-      `).join('');
+        `)
+      ];
+      zipList.innerHTML = listHtml.length > 0
+        ? listHtml.join('')
+        : '<div class="p-4 rounded-xl bg-white dark:bg-gray-800 text-xs text-slate-500 dark:text-gray-400 text-center">No hay archivos en esta pestaña de filtro.</div>';
     }
     zipReport.classList.remove('hidden');
   }
 
   const stagingPanel = document.getElementById('staging-pipeline-panel');
-  if (stagingPanel && (estructura.length > 0 || phantomNodes.length > 0)) {
+  if (stagingPanel && (estructura.length > 0 || zeroDocs.length > 0 || phantomNodes.length > 0)) {
     stagingPanel.classList.remove('hidden');
   }
 
   // Reemplazar tarjetas estáticas en #separated-docs-grid con los documentos reales y omisiones
   const grid = document.getElementById('separated-docs-grid');
-  if (!grid || (estructura.length === 0 && phantomNodes.length === 0)) return;
+  if (!grid || (estructura.length === 0 && zeroDocs.length === 0 && phantomNodes.length === 0)) return;
 
-  const docCards = estructura.map((doc, idx) => {
+  const docCards = visibleDocs.map(({ doc, idx, metaItem }) => {
     const nodeMatch = nodes[doc.index] || null;
     const alertsCount = nodeMatch?.audit?.alertas?.length || 0;
-    const isWarn = nodeMatch?.status === 'warn' || alertsCount > 0;
-    const borderCol = isWarn ? 'border-amber-300 dark:border-amber-700 bg-amber-50/40 dark:bg-amber-950/20' : 'border-sky-200 dark:border-sky-800/60 bg-sky-50/40 dark:bg-sky-950/20';
+    const isBad = Boolean(metaItem.isBad);
+    const isWarn = !isBad && (nodeMatch?.status === 'warn' || alertsCount > 0);
+    const borderCol = isBad
+      ? 'border-2 border-rose-500 bg-rose-50/90 dark:bg-rose-950/40'
+      : isWarn
+      ? 'border-amber-300 dark:border-amber-700 bg-amber-50/40 dark:bg-amber-950/20'
+      : 'border-sky-200 dark:border-sky-800/60 bg-sky-50/40 dark:bg-sky-950/20';
+
+    const overrideVal = BACKEND_STATE.manualMovementOverrides?.[metaItem.docKey] || '';
+    const moveOptionsHtml = [
+      `<option value="AUTO" ${!overrideVal ? 'selected' : ''}>Asignación automática (${esc(metaItem.movementLabel)})</option>`,
+      ...movements.map(mv => `<option value="${esc(mv.id)}" ${overrideVal === mv.id ? 'selected' : ''}>Mover a ${esc(mv.shortLabel)}${mv.pedimento ? ' · Ped. ' + esc(mv.pedimento) : ''}</option>`),
+      `<option value="ANOMALIES" ${overrideVal === 'ANOMALIES' ? 'selected' : ''}>Marcar en rojo (No pertenece / Error)</option>`
+    ].join('');
 
     return `
       <div class="p-5 rounded-2xl border ${borderCol} hover:shadow-md transition-all flex flex-col justify-between min-w-0 overflow-hidden">
         <div class="min-w-0">
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+            <span class="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold ${_movBadgeClasses(metaItem.movementColor)}">
+              ${esc(metaItem.movementLabel)}
+            </span>
+            ${isBad ? `
+              <span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-rose-600 text-white shrink-0 whitespace-nowrap">
+                ${esc(metaItem.badgeLabel || 'NO PERTENECE')}
+              </span>
+            ` : `
+              <span class="text-[10px] font-bold px-2 py-0.5 rounded-full shrink-0 whitespace-nowrap ${isWarn ? 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300' : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300'}">
+                ${Number(doc.confianza_pct || 100).toFixed(1)}% ML
+              </span>
+            `}
+          </div>
           <div class="flex items-start justify-between gap-2.5 mb-3">
             <div class="min-w-0 flex-1">
-              <h4 class="text-sm font-bold text-gray-900 dark:text-white break-words leading-snug">${esc(doc.nombre_amigable)}</h4>
-              <span class="text-[11px] font-mono text-gray-500 dark:text-gray-400 break-all leading-snug block mt-1" title="${esc(doc.archivo_original)}">${esc(doc.archivo_original)}</span>
+              <h4 class="text-sm font-bold ${isBad ? 'text-rose-900 dark:text-rose-100' : 'text-gray-900 dark:text-white'} break-words leading-snug">${esc(doc.nombre_amigable)}</h4>
+              <span class="text-[11px] font-mono ${isBad ? 'text-rose-700 dark:text-rose-300' : 'text-gray-500 dark:text-gray-400'} break-all leading-snug block mt-1" title="${esc(doc.archivo_original)}">${esc(doc.archivo_original)}</span>
             </div>
-            <span class="text-[10px] font-bold px-2 py-0.5 rounded-full shrink-0 whitespace-nowrap ${isWarn ? 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300' : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300'}">
-              ${Number(doc.confianza_pct || 100).toFixed(1)}% ML
-            </span>
           </div>
-          <div class="space-y-2 text-xs text-gray-600 dark:text-gray-300 pt-2.5 border-t border-gray-200/70 dark:border-gray-700/60">
+          ${isBad ? `
+            <div class="mb-3 p-2.5 rounded-xl bg-rose-100/90 dark:bg-rose-900/40 border border-rose-300 dark:border-rose-700 text-[11px] font-semibold text-rose-800 dark:text-rose-200 break-words leading-snug">
+              <i class="fa-solid fa-circle-exclamation mr-1"></i>
+              ${esc((metaItem.reasons || []).map(r => r.text || r).join(' · '))}
+            </div>
+          ` : ''}
+          <div class="space-y-2 text-xs text-gray-600 dark:text-gray-300 pt-2.5 border-t ${isBad ? 'border-rose-200 dark:border-rose-800/70' : 'border-gray-200/70 dark:border-gray-700/60'}">
             <div class="flex items-start justify-between gap-3"><span class="text-gray-400 shrink-0">Clase:</span> <strong class="font-mono text-[11px] text-right break-all leading-snug min-w-0">${esc(doc.clase_documento)}</strong></div>
-            <div class="flex items-start justify-between gap-3"><span class="text-gray-400 shrink-0">Carpeta ZIP:</span> <strong class="font-mono text-[11px] text-right break-all leading-snug min-w-0">${esc(doc.carpeta_normativa)}</strong></div>
-            <div class="flex items-start justify-between gap-3"><span class="text-gray-400 shrink-0">Nombre Std:</span> <strong class="font-mono text-[11px] text-right break-all leading-snug min-w-0">${esc(doc.nombre_estandarizado)}</strong></div>
+            <div class="flex items-start justify-between gap-3"><span class="text-gray-400 shrink-0">Fecha doc.:</span> <strong class="font-mono text-[11px] text-right break-words leading-snug min-w-0">${esc(metaItem.detectedDate || 'Sin fecha detectada')}</strong></div>
+            ${metaItem.materialPreview ? `<div class="flex items-start justify-between gap-3"><span class="text-gray-400 shrink-0">Material:</span> <strong class="font-mono text-[11px] text-right break-words leading-snug min-w-0">${esc(metaItem.materialPreview)}</strong></div>` : ''}
+            ${(metaItem.fracciones || []).length > 0 ? `<div class="flex items-start justify-between gap-3"><span class="text-gray-400 shrink-0">Fracciones:</span> <strong class="font-mono text-[11px] text-right break-all leading-snug min-w-0">${esc(metaItem.fracciones.join(', '))}</strong></div>` : ''}
+            <div class="flex items-start justify-between gap-3"><span class="text-gray-400 shrink-0">Carpeta .ZIP:</span> <strong class="font-mono text-[11px] text-right break-all leading-snug min-w-0">${esc(metaItem.zipPathByMovement)}</strong></div>
+            <div class="flex items-start justify-between gap-3"><span class="text-gray-400 shrink-0">Criterio:</span> <strong class="text-[11px] text-right break-words leading-snug min-w-0 ${isBad ? 'text-rose-700 dark:text-rose-300' : 'text-emerald-700 dark:text-emerald-300'}">${esc(metaItem.matchSummary || 'Clasificado')}</strong></div>
             <div class="flex items-start justify-between gap-3"><span class="text-gray-400 shrink-0">Tamaño:</span> <strong class="text-right whitespace-nowrap">${Number(doc.peso_kb || 0).toFixed(2)} KB</strong></div>
           </div>
         </div>
-        <div class="mt-4 pt-3 border-t border-gray-200/70 dark:border-gray-700/60">
+        <div class="mt-4 pt-3 border-t ${isBad ? 'border-rose-200 dark:border-rose-800/70' : 'border-gray-200/70 dark:border-gray-700/60'} space-y-2.5">
           <div class="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono">
             <span class="text-gray-500 break-all">SHA-256: ${esc((doc.sha256 || '').slice(0, 12))}...</span>
-            <span class="shrink-0 ${isWarn ? 'text-amber-600 font-bold' : 'text-emerald-600 font-bold'}">${isWarn ? `${alertsCount} alerta(s)` : 'Validado'}</span>
+            <span class="shrink-0 ${isBad ? 'text-rose-600 dark:text-rose-300 font-bold' : isWarn ? 'text-amber-600 font-bold' : 'text-emerald-600 font-bold'}">
+              ${isBad ? 'Marcado en rojo' : isWarn ? `${alertsCount} alerta(s)` : 'Validado'}
+            </span>
           </div>
-          <button type="button" onclick="abrirArchivoExpediente(${idx})" class="mt-3 w-full py-2 px-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-sm transition-all flex items-center justify-center gap-2 cursor-pointer">
+          <select onchange="reasignarDocumentoAMovimiento('${esc(metaItem.docKey)}', this.value)" class="w-full px-2.5 py-1.5 rounded-lg border ${isBad ? 'border-rose-300 dark:border-rose-700 bg-white dark:bg-gray-900 text-rose-900 dark:text-rose-100' : 'border-slate-200 dark:border-gray-700 bg-white dark:bg-gray-900 text-slate-700 dark:text-gray-200'} text-[11px] font-semibold">
+            ${moveOptionsHtml}
+          </select>
+          <button type="button" onclick="abrirArchivoExpediente(${idx}, '${esc(metaItem.movementId)}')" class="w-full py-2 px-3 rounded-xl ${isBad ? 'bg-rose-600 hover:bg-rose-700' : 'bg-blue-600 hover:bg-blue-700'} text-white text-xs font-bold shadow-sm transition-all flex items-center justify-center gap-2 cursor-pointer">
             <i class="fa-solid fa-eye"></i>
             <span>Abrir archivo</span>
           </button>
@@ -1777,27 +4534,189 @@ function renderDocumentosClasificadosEnBuzon(data) {
     `;
   });
 
-  const phantomCards = phantomNodes.map(n => `
-    <div class="p-5 rounded-2xl border-2 border-dashed border-rose-400 dark:border-rose-700 bg-rose-50/70 dark:bg-rose-950/30 flex flex-col justify-between min-w-0 overflow-hidden">
+  const zeroCards = visibleZeroDocs.map(zm => `
+    <div class="p-5 rounded-2xl border-2 border-rose-500 bg-rose-50/90 dark:bg-rose-950/40 flex flex-col justify-between min-w-0 overflow-hidden">
       <div class="min-w-0">
-        <div class="flex items-start justify-between gap-2 mb-2">
-          <div class="min-w-0 flex-1">
-            <h4 class="text-sm font-bold text-rose-800 dark:text-rose-200 break-words leading-snug">${esc(n.type)}</h4>
-            <span class="text-[11px] font-mono text-rose-600 dark:text-rose-400 break-all block mt-0.5">${esc(n.folio)}</span>
-          </div>
-          <span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-rose-600 text-white shrink-0">FALTANTE</span>
+        <div class="flex items-center justify-between gap-2 mb-2.5">
+          <span class="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-rose-600 text-white">0.00 KB</span>
+          <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-600 text-white">${esc(zm.badgeLabel)}</span>
         </div>
-        <p class="text-xs text-rose-700 dark:text-rose-300 mt-2 break-words leading-relaxed">
-          ${esc(n.audit?.alertas?.[0]?.descripcion || n.subtype)}
+        <h4 class="text-sm font-bold text-rose-900 dark:text-rose-100 break-words leading-snug">${esc(zm.nombre_amigable)}</h4>
+        <span class="text-[11px] font-mono text-rose-700 dark:text-rose-300 break-all block mt-1">${esc(zm.archivo_original)}</span>
+        <p class="text-xs text-rose-700 dark:text-rose-300 font-semibold mt-2 break-words leading-relaxed">
+          ${esc((zm.reasons || []).map(r => r.text || r).join(' · '))}
         </p>
       </div>
-      <div class="mt-3 pt-2 border-t border-rose-200 dark:border-rose-800 text-[11px] font-semibold text-rose-700 dark:text-rose-300 break-words">
-        ${esc(n.audit?.alertas?.[0]?.infraccion || 'Omisión detectada Anexo 22')}
+      <div class="mt-3 pt-2 border-t border-rose-200 dark:border-rose-800 text-[11px] font-mono text-rose-700 dark:text-rose-300 break-all">
+        ${esc(zm.zipPathByMovement)}
       </div>
     </div>
   `);
 
-  grid.innerHTML = [...docCards, ...phantomCards].join('');
+  const phantomCards = activeFilter === 'ALL'
+    ? phantomNodes.map(n => `
+      <div class="p-5 rounded-2xl border-2 border-dashed border-rose-400 dark:border-rose-700 bg-rose-50/70 dark:bg-rose-950/30 flex flex-col justify-between min-w-0 overflow-hidden">
+        <div class="min-w-0">
+          <div class="flex items-start justify-between gap-2 mb-2">
+            <div class="min-w-0 flex-1">
+              <h4 class="text-sm font-bold text-rose-800 dark:text-rose-200 break-words leading-snug">${esc(n.type)}</h4>
+              <span class="text-[11px] font-mono text-rose-600 dark:text-rose-400 break-all block mt-0.5">${esc(n.folio)}</span>
+            </div>
+            <span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-rose-600 text-white shrink-0">FALTANTE</span>
+          </div>
+          <p class="text-xs text-rose-700 dark:text-rose-300 mt-2 break-words leading-relaxed">
+            ${esc(n.audit?.alertas?.[0]?.descripcion || n.subtype)}
+          </p>
+        </div>
+        <div class="mt-3 pt-2 border-t border-rose-200 dark:border-rose-800 text-[11px] font-semibold text-rose-700 dark:text-rose-300 break-words">
+          ${esc(n.audit?.alertas?.[0]?.infraccion || 'Omisión detectada Anexo 22')}
+        </div>
+      </div>
+    `)
+    : [];
+
+  const allCards = [...docCards, ...zeroCards, ...phantomCards];
+  grid.innerHTML = allCards.length > 0
+    ? allCards.join('')
+    : '<div class="col-span-full p-6 rounded-2xl bg-slate-50 dark:bg-gray-900/60 border border-slate-200 dark:border-gray-700 text-center text-xs text-slate-500 dark:text-gray-400">✓ Sin documentos en rojo ni coincidencias para este filtro.</div>';
+}
+
+function renderMovimientosSeparacionPanel(analysis, dbId) {
+  if (!analysis || !analysis.stats) return '';
+  const stats = analysis.stats;
+  const movements = analysis.movements || [];
+  const badDocs = analysis.badDocs || [];
+  const docMetaByIndex = analysis.docMetaByIndex || {};
+
+  const movCardsHtml = movements.map(mv => {
+    const hsList = Array.from(mv.fracciones || []);
+    const filesListHtml = mv.docIndices.map(dIdx => {
+      const mItem = docMetaByIndex[dIdx] || {};
+      const fname = mItem.archivo_original || `Documento ${dIdx + 1}`;
+      const subInfo = [mItem.detectedDate || '', mItem.carpeta_normativa || ''].filter(Boolean).join(' · ');
+      return `
+        <div class="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-white dark:bg-gray-800/80 border ${mItem.isBad ? 'border-rose-300 dark:border-rose-800' : 'border-slate-200 dark:border-gray-700'} text-[11px] min-w-0">
+          <div class="min-w-0 flex-1">
+            <div class="font-mono font-semibold text-slate-800 dark:text-gray-100 truncate" title="${esc(fname)}">${esc(fname)}</div>
+            ${subInfo ? `<div class="text-[10px] text-slate-500 dark:text-gray-400 truncate">${esc(subInfo)}</div>` : ''}
+          </div>
+          <button type="button" onclick="abrirArchivoExpediente(${dIdx}, '${esc(mv.id)}')" class="px-2 py-1 rounded-md ${mItem.isBad ? 'bg-rose-600 hover:bg-rose-700' : 'bg-blue-600 hover:bg-blue-700'} text-white text-[10px] font-bold inline-flex items-center gap-1 shrink-0 cursor-pointer transition-colors">
+            <i class="fa-solid fa-eye"></i>
+            <span>Ver</span>
+          </button>
+        </div>
+      `;
+    }).join('');
+
+    const isMovActive = mv.id === (BACKEND_STATE.activeWorkflowMovementId || movements[0]?.id);
+    return `
+    <div class="p-4 sm:p-5 rounded-2xl bg-slate-50 dark:bg-gray-900/70 ${isMovActive ? 'border-2 border-blue-500 ring-2 ring-blue-500/15' : 'border border-slate-200 dark:border-gray-700'} flex flex-col justify-between gap-3 min-w-0">
+      <div class="min-w-0">
+        <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
+          <div class="flex items-center gap-1.5 flex-wrap">
+            <span class="px-2.5 py-0.5 rounded-full text-[11px] font-mono font-bold ${_movBadgeClasses(mv.color)}">
+              ${esc(mv.shortLabel)}
+            </span>
+            ${isMovActive ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-blue-600 text-white">Activo en flujo</span>` : ''}
+          </div>
+          <span class="text-xs font-mono font-bold text-slate-600 dark:text-gray-300">
+            ${mv.docIndices.length} documento(s)
+          </span>
+        </div>
+        <h5 class="text-sm font-extrabold text-slate-900 dark:text-white break-words">${esc(mv.title)}</h5>
+        <p class="text-[11px] font-mono text-slate-500 dark:text-gray-400 break-all mt-1">
+          Carpeta Nivel 1 ZIP: <strong>${esc(mv.folderName)}/</strong>
+        </p>
+        <p class="text-[11px] text-slate-500 dark:text-gray-400 mt-1 break-words">
+          RFC: <strong class="font-mono">${esc(mv.rfc || '—')}</strong> · Pat/Ad: <strong class="font-mono">${esc(mv.patente || '—')}/${esc(mv.aduana || '—')}</strong>
+        </p>
+        <div class="mt-2 flex flex-wrap gap-1.5 text-[10px] font-mono">
+          ${mv.dateLabel ? `<span class="px-2 py-0.5 rounded bg-sky-100/80 dark:bg-sky-900/40 text-sky-800 dark:text-sky-200"><i class="fa-regular fa-calendar mr-1"></i>${esc(mv.dateLabel)}</span>` : ''}
+          ${mv.materialSummary ? `<span class="px-2 py-0.5 rounded bg-amber-100/80 dark:bg-amber-900/40 text-amber-800 dark:text-amber-200">Material: ${esc(mv.materialSummary)}</span>` : ''}
+          ${hsList.length > 0 ? `<span class="px-2 py-0.5 rounded bg-emerald-100/80 dark:bg-emerald-900/40 text-emerald-800 dark:text-emerald-200">Fracc.: ${esc(hsList.slice(0, 3).join(', '))}</span>` : ''}
+        </div>
+        ${filesListHtml ? `
+          <div class="mt-3 max-h-44 overflow-y-auto space-y-1.5 pr-1">
+            ${filesListHtml}
+          </div>
+        ` : ''}
+      </div>
+      <div class="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-200/70 dark:border-gray-700/70">
+        <button type="button" onclick="abrirVisorPorMovimiento('${esc(mv.id)}')" class="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold cursor-pointer inline-flex items-center gap-1.5 shadow-sm">
+          <i class="fa-solid fa-eye"></i> Visualizar (${esc(mv.shortLabel)})
+        </button>
+        <button type="button" onclick="trabajarMovimientoEnPaso('${esc(mv.id)}', 'cove')" class="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold cursor-pointer inline-flex items-center gap-1 shadow-sm" title="Abrir Generador COVE con los datos de ${esc(mv.shortLabel)}">
+          <i class="fa-solid fa-file-invoice"></i> COVE
+        </button>
+        <button type="button" onclick="trabajarMovimientoEnPaso('${esc(mv.id)}', 'comparator')" class="px-3 py-1.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold cursor-pointer inline-flex items-center gap-1 shadow-sm" title="Abrir Auditoría SAT con los datos de ${esc(mv.shortLabel)}">
+          <i class="fa-solid fa-shield-halved"></i> SAT
+        </button>
+        <button type="button" onclick="seleccionarFiltroMovimientoBuzon('${esc(mv.id)}'); document.getElementById('staging-pipeline-panel')?.scrollIntoView({behavior:'smooth'});" class="px-3 py-1.5 rounded-xl bg-white dark:bg-gray-800 border border-slate-300 dark:border-gray-600 hover:border-blue-500 text-xs font-bold text-slate-700 dark:text-gray-200 cursor-pointer">
+          <i class="fa-solid fa-filter mr-1 text-blue-600"></i> Filtrar
+        </button>
+        <button type="button" onclick="apiDescargarZipOrdenado('${esc(dbId)}', '${esc(mv.id)}')" class="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer">
+          <i class="fa-solid fa-file-zipper mr-1"></i> .ZIP ${esc(mv.shortLabel)}
+        </button>
+      </div>
+    </div>
+  `;
+  }).join('');
+
+  const redAlertBox = badDocs.length > 0
+    ? `
+      <div class="p-4 sm:p-5 rounded-2xl border-2 border-rose-500 bg-rose-50/90 dark:bg-rose-950/35 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-2 text-rose-800 dark:text-rose-200 font-extrabold text-sm">
+            <i class="fa-solid fa-triangle-exclamation text-rose-600 dark:text-rose-400 text-base"></i>
+            <span>Documentos marcados en rojo (mal o no pertenecen): ${badDocs.length} archivo(s) · ${stats.badDocsPct}% del lote</span>
+          </div>
+          <button type="button" onclick="seleccionarFiltroMovimientoBuzon('ANOMALIES'); document.getElementById('staging-pipeline-panel')?.scrollIntoView({behavior:'smooth'});" class="px-3 py-1 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold cursor-pointer">
+            Filtrar en rojo
+          </button>
+        </div>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+          ${badDocs.map(b => `
+            <div class="p-3 rounded-xl bg-white/95 dark:bg-gray-900/80 border border-rose-300 dark:border-rose-800 flex items-start justify-between gap-2 min-w-0">
+              <div class="min-w-0 flex-1">
+                <div class="flex items-center gap-1.5 flex-wrap">
+                  <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-600 text-white">${esc(b.badgeLabel || 'NO PERTENECE')}</span>
+                  <strong class="text-xs font-mono text-rose-900 dark:text-rose-100 break-all">${esc(b.archivo_original)}</strong>
+                </div>
+                <p class="text-[11px] text-rose-700 dark:text-rose-300 mt-1 break-words">${esc((b.reasons || []).map(r => r.text || r).join(' · '))}</p>
+              </div>
+              ${Number.isInteger(b.docIndex) && b.docIndex >= 0 ? `
+                <button type="button" onclick="abrirArchivoExpediente(${b.docIndex}, 'ANOMALIES')" class="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold shrink-0 cursor-pointer">
+                  Abrir
+                </button>
+              ` : ''}
+            </div>
+          `).join('')}
+        </div>
+      </div>
+    `
+    : '';
+
+  return `
+    <div class="p-6 sm:p-8 rounded-3xl bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 shadow-lg space-y-5">
+      <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-gray-200 dark:border-gray-700">
+        <div>
+          <span class="text-xs font-mono font-bold uppercase text-blue-600 dark:text-sky-400">
+            Separación Automática por Movimientos &amp; Control de Pertenencia
+          </span>
+          <h4 class="text-lg font-extrabold text-gray-900 dark:text-white">
+            ${stats.isMultiMovement ? `Se detectaron ${stats.totalMovements} movimientos aduanales distintos` : 'Identificación de movimiento único y estructura .ZIP'}
+          </h4>
+        </div>
+        <div class="flex flex-wrap items-center gap-2 text-xs font-bold">
+          <span class="px-3 py-1 rounded-full bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300">${stats.totalMovements} Movimiento(s)</span>
+          <span class="px-3 py-1 rounded-full bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300">${stats.validDocsCount} Válido(s)</span>
+          <span class="px-3 py-1 rounded-full ${stats.badDocsCount > 0 ? 'bg-rose-600 text-white' : 'bg-slate-100 text-slate-600 dark:bg-gray-900 dark:text-gray-300'}">${stats.badDocsCount} En rojo</span>
+        </div>
+      </div>
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-4">${movCardsHtml}</div>
+      ${redAlertBox}
+    </div>
+  `;
 }
 
 function renderBackendAnalysisDashboard(data) {
@@ -1811,6 +4730,7 @@ function renderBackendAnalysisDashboard(data) {
   const metrics = data.metrics || {};
   const nodes = data.nodes || [];
   const dbId = data.expediente_db_id || data.batchId;
+  const analysis = BACKEND_STATE.movementAnalysis || analizarMovimientosYAnomalias(data);
 
   const scoreVal = extraerScoreAuditoria(data);
   const dangerNodes = nodes.filter(n => n.status === 'danger' || n.format === 'FALTANTE');
@@ -1850,7 +4770,7 @@ function renderBackendAnalysisDashboard(data) {
           <div class="flex flex-wrap items-center gap-3 shrink-0">
             <button onclick="apiDescargarZipOrdenado('${esc(dbId)}')" class="px-5 py-3.5 rounded-2xl bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-400 hover:to-teal-500 text-white font-extrabold text-xs sm:text-sm shadow-lg shadow-emerald-500/30 flex items-center gap-2 transition-all transform hover:-translate-y-0.5">
               <i class="fa-solid fa-file-zipper text-base"></i>
-              <span>Descargar .ZIP Ordenado Anti-Multas</span>
+              <span>Descargar .ZIP por Movimientos</span>
             </button>
             <button onclick="navigate('lineage')" class="px-4 py-3.5 rounded-2xl bg-white/10 hover:bg-white/20 border border-white/20 text-white font-bold text-xs sm:text-sm flex items-center gap-2 transition-all">
               <i class="fa-solid fa-diagram-project text-sky-400"></i>
@@ -1860,11 +4780,14 @@ function renderBackendAnalysisDashboard(data) {
         </div>
       </div>
 
+      <!-- 1B. SEPARACIÓN POR MOVIMIENTOS Y ARCHIVOS EN ROJO -->
+      ${renderMovimientosSeparacionPanel(analysis, dbId)}
+
       <!-- 2. LIQUIDACIÓN Y CÁLCULO ADUANAL (CustomsArithmeticSummary) -->
       ${calc ? renderCalculoAduanalCard(calc) : ''}
 
-      <!-- 3. VISTA PREVIA DE ESTRUCTURA ORDENADA DEL .ZIP (5 CARPETAS NORMATIVAS) -->
-      ${renderEstructuraOrdenadaCard(estructura, dbId)}
+      <!-- 3. VISTA PREVIA DE ESTRUCTURA ORDENADA DEL .ZIP (NIVEL 1 MOVIMIENTOS -> NIVEL 2 5 CARPETAS) -->
+      ${renderEstructuraOrdenadaCard(estructura, dbId, analysis)}
 
       <!-- 4. CONSOLA DE TELEMETRÍA Y LOGS DEL PIPELINE (ms y RAM MB) -->
       ${renderPipelineLogsCard(logs, metrics)}
@@ -2018,8 +4941,13 @@ function renderCalculoAduanalCard(calc) {
   `;
 }
 
-function renderEstructuraOrdenadaCard(estructura, dbId) {
-  if (!estructura || estructura.length === 0) return '';
+function renderEstructuraOrdenadaCard(estructura, dbId, analysis = null) {
+  const zeroDocs = (analysis?.docMetaList || []).filter(m => m.isLocalOnly);
+  if ((!estructura || estructura.length === 0) && zeroDocs.length === 0) return '';
+
+  const docMetaByIndex = analysis?.docMetaByIndex || {};
+  const badCount = analysis?.stats?.badDocsCount || 0;
+  const movCount = analysis?.stats?.totalMovements || 1;
 
   return `
     <div class="p-7 sm:p-8 rounded-3xl bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 shadow-lg">
@@ -2027,14 +4955,14 @@ function renderEstructuraOrdenadaCard(estructura, dbId) {
         <div>
           <h4 class="text-base font-extrabold text-gray-900 dark:text-white flex items-center gap-2">
             <i class="fa-solid fa-folder-tree text-amber-500"></i>
-            Plan de Organización Normativa Anti-Multas (${estructura.length} archivos clasificados por IA)
+            Plan .ZIP Nivel 1 por Movimientos (${movCount} mov. · ${estructura.length + zeroDocs.length} archivos${badCount > 0 ? ` · ${badCount} en rojo` : ''})
           </h4>
           <p class="text-xs text-gray-500 dark:text-gray-400">
-            Estructura lista para descarga en <code>GET /api/v1/expedientes/${esc(dbId)}/exportar-zip</code> con binarios originales intactos desde SQLite.
+            Primera separación por carpeta de movimiento (<code>MOV_01_...</code>, <code>MOV_02_...</code>) y subcarpetas normativas dentro de cada movimiento.
           </p>
         </div>
         <button onclick="apiDescargarZipOrdenado('${esc(dbId)}')" class="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold flex items-center gap-2 shrink-0">
-          <i class="fa-solid fa-download"></i> Exportar .ZIP (${estructura.length} docs)
+          <i class="fa-solid fa-download"></i> Exportar .ZIP por Movimientos (${estructura.length})
         </button>
       </div>
 
@@ -2043,35 +4971,75 @@ function renderEstructuraOrdenadaCard(estructura, dbId) {
           <thead class="bg-gray-100 dark:bg-gray-900 text-gray-600 dark:text-gray-300 uppercase">
             <tr>
               <th class="py-3.5 px-4">#</th>
+              <th class="py-3.5 px-4">Movimiento</th>
               <th class="py-3.5 px-4">Archivo Original</th>
+              <th class="py-3.5 px-4">Fecha / Material</th>
               <th class="py-3.5 px-4">Clase ML (.joblib)</th>
               <th class="py-3.5 px-4">Confianza</th>
-              <th class="py-3.5 px-4">Carpeta Normativa y Nombre Estandarizado</th>
+              <th class="py-3.5 px-4">Ruta .ZIP (Mov. / Carpeta Normativa)</th>
               <th class="py-3.5 px-4">SHA-256 / Bóveda</th>
               <th class="py-3.5 px-4 text-right">Acción</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-gray-200 dark:divide-gray-700">
-            ${estructura.map((doc, idx) => `
-              <tr class="hover:bg-gray-50 dark:hover:bg-gray-800/50">
-                <td class="py-3.5 px-4 font-mono text-gray-400 whitespace-nowrap">${doc.index}</td>
-                <td class="py-3.5 px-4 font-mono font-semibold text-gray-900 dark:text-white break-all min-w-[160px]">${esc(doc.archivo_original)} <span class="text-gray-400 whitespace-nowrap">(${doc.peso_kb} KB)</span></td>
+            ${estructura.map((doc, idx) => {
+              const metaItem = docMetaByIndex[idx];
+              const isBad = Boolean(metaItem?.isBad);
+              const movLabel = metaItem?.movementLabel || 'MOV 01';
+              const movColor = metaItem?.movementColor || 'sky';
+              const zipPath = metaItem?.zipPathByMovement || doc.ruta_destino_zip;
+              const rowCls = isBad
+                ? 'bg-rose-50/90 dark:bg-rose-950/40 border-l-4 border-rose-500 hover:bg-rose-100/80 dark:hover:bg-rose-950/60'
+                : 'hover:bg-gray-50 dark:hover:bg-gray-800/50';
+
+              return `
+              <tr class="${rowCls}">
+                <td class="py-3.5 px-4 font-mono ${isBad ? 'text-rose-700 dark:text-rose-300 font-bold' : 'text-gray-400'} whitespace-nowrap">${doc.index}</td>
+                <td class="py-3.5 px-4 whitespace-nowrap">
+                  <span class="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold ${_movBadgeClasses(movColor)}">${esc(movLabel)}</span>
+                </td>
+                <td class="py-3.5 px-4 font-mono font-semibold ${isBad ? 'text-rose-900 dark:text-rose-100' : 'text-gray-900 dark:text-white'} break-all min-w-[160px]">
+                  ${esc(doc.archivo_original)} <span class="text-gray-400 whitespace-nowrap">(${doc.peso_kb} KB)</span>
+                  ${isBad ? `<div class="text-[11px] font-sans font-bold text-rose-700 dark:text-rose-300 mt-1 break-words">${esc((metaItem.reasons || []).map(r => r.text || r).join(' · '))}</div>` : ''}
+                </td>
+                <td class="py-3.5 px-4 min-w-[155px] text-[11px]">
+                  <div class="font-mono font-semibold text-gray-800 dark:text-gray-200">${esc(metaItem?.detectedDate || 'Sin fecha')}</div>
+                  ${metaItem?.materialPreview ? `<div class="font-mono text-[10px] text-amber-700 dark:text-amber-300 mt-0.5 break-words">${esc(metaItem.materialPreview)}</div>` : ''}
+                  ${metaItem?.matchSummary && !isBad ? `<div class="text-[10px] text-emerald-700 dark:text-emerald-300 mt-0.5 break-words">${esc(metaItem.matchSummary)}</div>` : ''}
+                </td>
                 <td class="py-3.5 px-4 min-w-[150px]">
-                  <span class="px-2 py-0.5 rounded bg-sky-100 text-sky-800 dark:bg-sky-900/50 dark:text-sky-300 font-mono font-bold text-[10px] break-all inline-block">${esc(doc.clase_documento)}</span>
+                  <span class="px-2 py-0.5 rounded ${isBad ? 'bg-rose-600 text-white' : 'bg-sky-100 text-sky-800 dark:bg-sky-900/50 dark:text-sky-300'} font-mono font-bold text-[10px] break-all inline-block">${isBad ? esc(metaItem.badgeLabel || 'NO PERTENECE') : esc(doc.clase_documento)}</span>
                   <div class="text-[11px] text-gray-500 mt-0.5 break-words">${esc(doc.nombre_amigable)}</div>
                 </td>
-                <td class="py-3.5 px-4 font-mono font-bold text-emerald-600 dark:text-emerald-400 whitespace-nowrap">${doc.confianza_pct}%</td>
-                <td class="py-3.5 px-4 font-mono text-[11px] text-amber-700 dark:text-amber-300 break-all min-w-[180px]">${esc(doc.ruta_destino_zip)}</td>
+                <td class="py-3.5 px-4 font-mono font-bold ${isBad ? 'text-rose-600 dark:text-rose-300' : 'text-emerald-600 dark:text-emerald-400'} whitespace-nowrap">${doc.confianza_pct}%</td>
+                <td class="py-3.5 px-4 font-mono text-[11px] ${isBad ? 'text-rose-700 dark:text-rose-300 font-bold' : 'text-amber-700 dark:text-amber-300'} break-all min-w-[200px]">${esc(zipPath)}</td>
                 <td class="py-3.5 px-4 font-mono text-[10px] text-gray-500 whitespace-nowrap" title="${esc(doc.sha256)}">
                   ${esc((doc.sha256 || '').slice(0, 12))}...
                   <span class="block text-[9px] text-emerald-600 dark:text-emerald-400">${esc(doc.origen_contenido || 'SQLITE_BLOB')}</span>
                 </td>
                 <td class="py-3.5 px-4 text-right">
-                  <button type="button" onclick="abrirArchivoExpediente(${idx})" class="px-2.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap">
+                  <button type="button" onclick="abrirArchivoExpediente(${idx}, '${esc(metaItem?.movementId || 'MOV_1')}')" class="px-2.5 py-1.5 rounded-lg ${isBad ? 'bg-rose-600 hover:bg-rose-700' : 'bg-blue-600 hover:bg-blue-700'} text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap">
                     <i class="fa-solid fa-eye"></i>
                     <span>Abrir</span>
                   </button>
                 </td>
+              </tr>
+              `;
+            }).join('')}
+            ${zeroDocs.map(zm => `
+              <tr class="bg-rose-50/90 dark:bg-rose-950/40 border-l-4 border-rose-500">
+                <td class="py-3.5 px-4 font-mono text-rose-700 dark:text-rose-300 font-bold whitespace-nowrap">—</td>
+                <td class="py-3.5 px-4 whitespace-nowrap"><span class="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-rose-600 text-white">${esc(zm.movementLabel)}</span></td>
+                <td class="py-3.5 px-4 font-mono font-semibold text-rose-900 dark:text-rose-100 break-all min-w-[160px]">
+                  ${esc(zm.archivo_original)} <span class="text-rose-500 whitespace-nowrap">(0.0 KB)</span>
+                  <div class="text-[11px] font-sans font-bold text-rose-700 dark:text-rose-300 mt-1 break-words">${esc((zm.reasons || []).map(r => r.text || r).join(' · '))}</div>
+                </td>
+                <td class="py-3.5 px-4 font-mono text-[11px] text-rose-700">0 bytes</td>
+                <td class="py-3.5 px-4"><span class="px-2 py-0.5 rounded bg-rose-600 text-white font-mono font-bold text-[10px]">${esc(zm.badgeLabel)}</span></td>
+                <td class="py-3.5 px-4 font-mono font-bold text-rose-600 whitespace-nowrap">0%</td>
+                <td class="py-3.5 px-4 font-mono text-[11px] text-rose-700 dark:text-rose-300 font-bold break-all">${esc(zm.zipPathByMovement)}</td>
+                <td class="py-3.5 px-4 font-mono text-[10px] text-rose-500">LOCAL_0KB</td>
+                <td class="py-3.5 px-4 text-right text-[11px] font-mono text-rose-600">Sin bytes</td>
               </tr>
             `).join('')}
           </tbody>
@@ -2119,8 +5087,9 @@ function renderSemanticGraph4Columns(data) {
   const container = document.getElementById('backend-semantic-graph-canvas');
   if (!container || !data) return;
 
-  const nodes = data.nodes || [];
-  const edges = data.edges || [];
+  const ctx = obtenerContextoMovimientoActivo();
+  const nodes = (ctx && ctx.graphNodes && ctx.graphNodes.length > 0) ? ctx.graphNodes : (data.nodes || []);
+  const edges = (ctx && ctx.graphNodes && ctx.graphNodes.length > 0) ? ctx.graphEdges : (data.edges || []);
   const dbId = data.expediente_db_id || data.batchId;
 
   const maxY = nodes.reduce((max, n) => Math.max(max, Number(n.y) || 120), 400);
@@ -2198,22 +5167,31 @@ function renderSemanticGraph4Columns(data) {
   }).join('');
 
   const selectedNode = nodeMap[BACKEND_STATE.selectedNodeId] || nodes[0];
+  const graphMovPills = ctx && ctx.isMultiMovement
+    ? ctx.movements.map(mv => {
+        const active = mv.id === ctx.movementId;
+        return `<button type="button" onclick="seleccionarMovimientoTrabajo('${esc(mv.id)}', { fromUser: true })" class="px-2.5 py-1 rounded-lg text-xs font-mono font-bold cursor-pointer ${active ? 'bg-blue-600 text-white' : 'bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700'}">${esc(mv.shortLabel)}</button>`;
+      }).join('')
+    : '';
 
   container.innerHTML = `
     <div class="space-y-6">
       <div class="flex flex-wrap items-center justify-between gap-4 p-4 rounded-2xl bg-slate-900 text-white border border-slate-700">
         <div>
-          <span class="text-xs font-mono uppercase text-sky-400 font-bold">Grafo Normativo Anexo 22 · 4 Columnas Semánticas</span>
+          <span class="text-xs font-mono uppercase text-sky-400 font-bold">
+            Grafo Normativo Anexo 22 · 4 Columnas Semánticas${ctx?.shortLabel ? ` · ${esc(ctx.shortLabel)}` : ''}
+          </span>
           <h3 class="text-lg font-extrabold">
             Expediente #${esc(dbId)} · ${esc(data.batchName)} (${nodes.length} Nodos / ${edges.length} Aristas)
           </h3>
         </div>
         <div class="flex flex-wrap items-center gap-2">
+          ${graphMovPills}
           <button onclick="navigate('buzon')" class="px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold flex items-center gap-1.5">
             <i class="fa-solid fa-folder-open"></i> Subir Expediente
           </button>
-          <button onclick="apiDescargarZipOrdenado('${esc(dbId)}')" class="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1.5">
-            <i class="fa-solid fa-file-zipper"></i> Descargar .ZIP Ordenado
+          <button onclick="apiDescargarZipOrdenado('${esc(dbId)}', '${esc(ctx?.isMultiMovement ? ctx.movementId : '')}')" class="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1.5">
+            <i class="fa-solid fa-file-zipper"></i> Descargar .ZIP${ctx?.isMultiMovement ? ' ' + esc(ctx.shortLabel) : ' Ordenado'}
           </button>
         </div>
       </div>
@@ -2648,10 +5626,20 @@ async function cargarYRenderizarCatalogoClases() {
 
 function renderAuditorValidacionesEnComparator(data) {
   const tbody = document.getElementById('comparator-table-body');
-  if (!tbody || !data?.calculo_aduanal?.validaciones) return;
+  if (!tbody) return;
+  if (!BACKEND_STATE._defaultComparatorTbodyHtml) {
+    BACKEND_STATE._defaultComparatorTbodyHtml = tbody.innerHTML;
+  }
 
-  const calc = data.calculo_aduanal;
-  if (calc.validaciones.length === 0) return;
+  const ctx = obtenerContextoMovimientoActivo();
+  const calc = ctx ? ctx.calcScoped : data?.calculo_aduanal;
+  if (!calc?.validaciones || calc.validaciones.length === 0) {
+    if (BACKEND_STATE._defaultComparatorTbodyHtml) {
+      tbody.innerHTML = BACKEND_STATE._defaultComparatorTbodyHtml;
+    }
+    if (typeof updateSatComparatorTable === 'function') updateSatComparatorTable();
+    return;
+  }
 
   const rows = calc.validaciones.map(v => `
     <tr>

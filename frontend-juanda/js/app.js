@@ -795,44 +795,77 @@ function copyCadenaOriginal() {
   });
 }
 
+function _getActiveMovementMetaForExport() {
+  try {
+    if (typeof window !== 'undefined' && typeof window.obtenerContextoMovimientoActivo === 'function') {
+      const ctx = window.obtenerContextoMovimientoActivo();
+      if (ctx && ctx.movement) {
+        return {
+          id: ctx.movementId || ctx.movement.id || null,
+          shortLabel: ctx.shortLabel || ctx.movement.shortLabel || '',
+          fileTag: ctx.isMultiMovement ? String(ctx.fileTag || ctx.shortLabel || 'MOV').replace(/[^\w-]+/g, '').toUpperCase() : '',
+          pedimento: ctx.pedimento || '',
+          title: ctx.movement.title || '',
+          dateLabel: ctx.movement.dateLabel || '',
+          materialSummary: ctx.movement.materialSummary || '',
+          isMulti: Boolean(ctx.isMultiMovement)
+        };
+      }
+    }
+  } catch (_) {}
+  return { id: null, shortLabel: '', fileTag: '', pedimento: '', title: '', dateLabel: '', materialSummary: '', isMulti: false };
+}
+
 function downloadCoveJson() {
   readFormInputs();
   const c = APP_STATE.cove;
+  const mv = _getActiveMovementMetaForExport();
   const json = JSON.stringify(c, null, 2);
   const blob = new Blob([json], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = `COVE_${c.numeroFacturaOriginal || 'BORRADOR'}_${c.destinatario.identificacion || 'RFC'}.json`;
+  const movSuffix = mv.fileTag ? `${mv.fileTag}_` : '';
+  a.download = `COVE_${movSuffix}${c.numeroFacturaOriginal || 'BORRADOR'}_${c.destinatario.identificacion || 'RFC'}.json`;
   a.click();
   URL.revokeObjectURL(url);
+  const movPrefix = mv.isMulti && mv.shortLabel ? `[${mv.shortLabel}] ` : '';
+  if (mv.id && typeof window.markMovementStepProgress === 'function') {
+    window.markMovementStepProgress(mv.id, 'cove', `JSON (${c.numeroFacturaOriginal || 'Borrador'})`);
+  }
   if (typeof window.markWorkflowStepCompleted === 'function') {
-    window.markWorkflowStepCompleted('cove', `JSON COVE (${c.numeroFacturaOriginal || 'Borrador'})`);
+    window.markWorkflowStepCompleted('cove', `${movPrefix}JSON COVE (${c.numeroFacturaOriginal || 'Borrador'})`);
   }
   if (typeof window.recordWorkflowAction === 'function') {
-    window.recordWorkflowAction('cove', 'Exportó COVE en formato JSON', `Referencia: ${c.numeroFacturaOriginal || 'Borrador'}`);
+    window.recordWorkflowAction('cove', `${movPrefix}Exportó COVE en formato JSON`, `Referencia: ${c.numeroFacturaOriginal || 'Borrador'}`);
   }
-  showToast('Borrador JSON descargado con éxito.', 'success');
+  showToast(`Borrador JSON${mv.isMulti ? ` (${mv.shortLabel})` : ''} descargado con éxito.`, 'success');
 }
 
 function downloadCoveXml() {
   readFormInputs();
   const c = APP_STATE.cove;
+  const mv = _getActiveMovementMetaForExport();
   const xml = generateOfficialXml(c);
   const blob = new Blob([xml], { type: 'application/xml' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = `COVE_VUCEM_${c.numeroFacturaOriginal || 'BORRADOR'}.xml`;
+  const movSuffix = mv.fileTag ? `${mv.fileTag}_` : '';
+  a.download = `COVE_VUCEM_${movSuffix}${c.numeroFacturaOriginal || 'BORRADOR'}.xml`;
   a.click();
   URL.revokeObjectURL(url);
+  const movPrefix = mv.isMulti && mv.shortLabel ? `[${mv.shortLabel}] ` : '';
+  if (mv.id && typeof window.markMovementStepProgress === 'function') {
+    window.markMovementStepProgress(mv.id, 'cove', `XML VUCEM (${c.numeroFacturaOriginal || 'Borrador'})`);
+  }
   if (typeof window.markWorkflowStepCompleted === 'function') {
-    window.markWorkflowStepCompleted('cove', `XML VUCEM (${c.numeroFacturaOriginal || 'Borrador'})`);
+    window.markWorkflowStepCompleted('cove', `${movPrefix}XML VUCEM (${c.numeroFacturaOriginal || 'Borrador'})`);
   }
   if (typeof window.recordWorkflowAction === 'function') {
-    window.recordWorkflowAction('cove', 'Descargó XML oficial VUCEM', `Factura/COVE: ${c.numeroFacturaOriginal || 'Borrador'}`);
+    window.recordWorkflowAction('cove', `${movPrefix}Descargó XML oficial VUCEM`, `Factura/COVE: ${c.numeroFacturaOriginal || 'Borrador'}`);
   }
-  showToast('XML listo para VUCEM descargado.', 'success');
+  showToast(`XML${mv.isMulti ? ` (${mv.shortLabel})` : ''} listo para VUCEM descargado.`, 'success');
 }
 
 // ==========================================================================
@@ -1021,19 +1054,22 @@ function buildOfficialCovePdfBytes(c) {
     pushRaw(`${lineW} w ${strokeRgb} RG ${x1.toFixed(2)} ${y1.toFixed(2)} m ${x2.toFixed(2)} ${y2.toFixed(2)} l S\n`);
   };
 
+  const mvMeta = _getActiveMovementMetaForExport();
+  const movPdfTag = mvMeta.isMulti && mvMeta.shortLabel ? ` · Movimiento: ${mvMeta.shortLabel}${mvMeta.pedimento ? ` (Ped. ${mvMeta.pedimento})` : ''}` : '';
+
   const drawPageHeader = isCont => {
     const hdrH = isCont ? 30 : 46;
     drawRect(MARGIN, cursorY - hdrH, CONTENT_W, hdrH, '0.06 0.16 0.29', null);
     if (!isCont) {
       pushText(MARGIN + 10, cursorY - 17, 'Información de Valor y de Comercialización', 'F2', 12.5, '1 1 1');
-      pushText(MARGIN + 10, cursorY - 30, 'Ventanilla Digital Mexicana de Comercio Exterior · Comprobante de Valor Electrónico (COVE)', 'F1', 7.5, '0.80 0.85 0.91');
+      pushText(MARGIN + 10, cursorY - 30, `Ventanilla Digital Mexicana de Comercio Exterior · Comprobante de Valor Electrónico (COVE)${movPdfTag}`, 'F1', 7.5, '0.80 0.85 0.91');
       pushText(MARGIN + 10, cursorY - 40, `Factura / UUID: ${folioFactura}${folioAcuse ? `  ·  Acuse COVE: ${folioAcuse}` : ''}`, 'F3', 7.2, '0.62 0.82 1.00');
       drawRect(MARGIN + CONTENT_W - 102, cursorY - 19, 92, 13, '0.15 0.39 0.92', null);
       pushTextRight(MARGIN + CONTENT_W - 16, cursorY - 15.5, isExpo ? 'EXPORTACIÓN' : 'IMPORTACIÓN', 'F2', 7.5, '1 1 1');
       pushTextRight(MARGIN + CONTENT_W - 10, cursorY - 31, `Fecha Exp.: ${fechaDisp}`, 'F2', 8, '1 1 1');
     } else {
       pushText(MARGIN + 10, cursorY - 13, 'Información de Valor y de Comercialización (Continuación)', 'F2', 10, '1 1 1');
-      pushText(MARGIN + 10, cursorY - 23, `Factura / UUID: ${folioFactura}${folioAcuse ? ` · COVE: ${folioAcuse}` : ''}`, 'F3', 7.2, '0.80 0.85 0.91');
+      pushText(MARGIN + 10, cursorY - 23, `Factura / UUID: ${folioFactura}${folioAcuse ? ` · COVE: ${folioAcuse}` : ''}${movPdfTag}`, 'F3', 7.2, '0.80 0.85 0.91');
       pushTextRight(MARGIN + CONTENT_W - 10, cursorY - 18, `Fecha: ${fechaDisp} · ${c.tipoOperacion || ''}`, 'F2', 7.5, '1 1 1');
     }
     cursorY -= hdrH + 8;
@@ -1322,6 +1358,7 @@ function buildOfficialCovePdfBytes(c) {
 function downloadCovePdf() {
   readFormInputs();
   const c = APP_STATE.cove;
+  const mv = _getActiveMovementMetaForExport();
   if (!c.numeroFacturaOriginal && (!c.mercancias || c.mercancias.length === 0)) {
     showToast('Carga primero un expediente o captura al menos la factura y una mercancía para descargar el COVE en PDF.', 'error');
     return;
@@ -1331,27 +1368,32 @@ function downloadCovePdf() {
   const blob = new Blob([pdfBytes], { type: 'application/pdf' });
   const url = URL.createObjectURL(blob);
   const safeFolio = (getCoveActiveFolio() || clean(c.numeroFacturaOriginal) || 'BORRADOR').replace(/[^\w.-]+/g, '_');
+  const movSuffix = mv.fileTag ? `${mv.fileTag}_` : '';
   const a = document.createElement('a');
   a.href = url;
-  a.download = `COVE_OFICIAL_${safeFolio}.pdf`;
+  a.download = `COVE_OFICIAL_${movSuffix}${safeFolio}.pdf`;
   a.click();
   URL.revokeObjectURL(url);
 
+  const movPrefix = mv.isMulti && mv.shortLabel ? `[${mv.shortLabel}] ` : '';
   if (typeof addMovimientoRecord === 'function') {
     addMovimientoRecord({
       tipo: 'DESCARGA_COVE_PDF',
-      descripcion: `Comprobante oficial COVE generado en PDF (${(c.mercancias || []).length} partidas)`,
+      descripcion: `${movPrefix}Comprobante oficial COVE generado en PDF (${(c.mercancias || []).length} partidas)`,
       referencia: getCoveActiveFolio() || c.numeroFacturaOriginal || 'Sin folio',
       estatus: 'DESCARGADO'
     });
   }
+  if (mv.id && typeof window.markMovementStepProgress === 'function') {
+    window.markMovementStepProgress(mv.id, 'cove', `PDF COVE (${(c.mercancias || []).length} part.)`);
+  }
   if (typeof window.markWorkflowStepCompleted === 'function') {
-    window.markWorkflowStepCompleted('cove', `PDF COVE (${(c.mercancias || []).length} partidas)`);
+    window.markWorkflowStepCompleted('cove', `${movPrefix}PDF COVE (${(c.mercancias || []).length} partidas)`);
   }
   if (typeof window.recordWorkflowAction === 'function') {
-    window.recordWorkflowAction('cove', 'Generó y descargó PDF oficial COVE', `${c.numeroFacturaOriginal || 'COVE'} · ${(c.mercancias || []).length} partida(s)`);
+    window.recordWorkflowAction('cove', `${movPrefix}Generó y descargó PDF oficial COVE`, `${c.numeroFacturaOriginal || 'COVE'} · ${(c.mercancias || []).length} partida(s)`);
   }
-  showToast('✓ Comprobante oficial COVE (PDF VUCEM) descargado correctamente.', 'success');
+  showToast(`✓ Comprobante oficial COVE${mv.isMulti ? ` (${mv.shortLabel})` : ''} (PDF VUCEM) descargado correctamente.`, 'success');
 }
 
 function _ensureOfficialPrintSheet() {
@@ -1432,11 +1474,14 @@ function renderOfficialCovePrintSheet(c) {
         `;
       }).join('');
 
+  const mvMeta = _getActiveMovementMetaForExport();
+  const movPrintSub = mvMeta.isMulti && mvMeta.shortLabel ? ` · ${mvMeta.shortLabel}${mvMeta.pedimento ? ` (Ped. ${mvMeta.pedimento})` : ''}` : '';
+
   container.innerHTML = `
     <div class="cps-header">
       <div>
         <div class="cps-header-title">Información de Valor y de Comercialización</div>
-        <div class="cps-header-sub">Ventanilla Digital Mexicana de Comercio Exterior · Acuse de Valor (COVE)</div>
+        <div class="cps-header-sub">Ventanilla Digital Mexicana de Comercio Exterior · Acuse de Valor (COVE)${xmlEsc(movPrintSub)}</div>
       </div>
       <div style="text-align: right;">
         <div class="cps-badge">${isExpo ? 'EXPORTACIÓN' : 'IMPORTACIÓN'}</div>
@@ -2577,8 +2622,11 @@ function updateSatComparatorTable() {
 
 function runSatCrossAudit() {
   const env = (APP_STATE.satValidation && APP_STATE.satValidation.environment) === 'test' ? 'Pruebas WS' : 'Producción SAT';
-  
-  showToast(`⚡ Conectando con Web Services del SAT (${env})... Verificando CFDI y cotejo 3 vías.`, 'info');
+  const mv = _getActiveMovementMetaForExport();
+  const movPrefix = mv.isMulti && mv.shortLabel ? `[${mv.shortLabel}] ` : '';
+  const movSuffix = mv.shortLabel ? `${mv.shortLabel}${mv.pedimento ? ' · Ped. ' + mv.pedimento : ''}` : env;
+
+  showToast(`⚡ ${movPrefix}Conectando con Web Services del SAT (${env})... Verificando CFDI y cotejo 3 vías.`, 'info');
 
   setTimeout(() => {
     updateSatComparatorTable();
@@ -2587,19 +2635,22 @@ function runSatCrossAudit() {
     // Register movement in audit history
     addMovimientoRecord({
       tipo: 'AUDITORIA_SAT_EXITOSA',
-      descripcion: `Compulsa 3-Vías completada ante WebServices del SAT (${env}). 0 discrepancias fiscales detectadas.`,
-      referencia: (APP_STATE.satValidation && APP_STATE.satValidation.cfdi && APP_STATE.satValidation.cfdi.uuid) || 'Sin UUID',
+      descripcion: `${movPrefix}Compulsa 3-Vías completada ante WebServices del SAT (${env}). 0 discrepancias fiscales detectadas.`,
+      referencia: (APP_STATE.satValidation && APP_STATE.satValidation.cfdi && APP_STATE.satValidation.cfdi.uuid) || mv.pedimento || 'Sin UUID',
       estatus: 'CERTIFICADO'
     });
 
+    if (mv.id && typeof window.markMovementStepProgress === 'function') {
+      window.markMovementStepProgress(mv.id, 'comparator', `SAT ${env}`);
+    }
     if (typeof window.markWorkflowStepCompleted === 'function') {
-      window.markWorkflowStepCompleted('comparator', `Cotejo SAT ejecutado (${env})`);
+      window.markWorkflowStepCompleted('comparator', `${movPrefix}Cotejo SAT (${env})`);
     }
     if (typeof window.recordWorkflowAction === 'function') {
-      window.recordWorkflowAction('comparator', 'Ejecutó validación cruzada 3-Vías SAT', `Entorno: ${env}`);
+      window.recordWorkflowAction('comparator', `${movPrefix}Ejecutó validación cruzada 3-Vías SAT`, `Movimiento: ${movSuffix} · Entorno: ${env}`);
     }
 
-    showToast('✓ Validación SAT exitosa: CFDI VIGENTE en servidores fiscales, RFC sin incidencias 69-B y domicilio localizado.', 'success');
+    showToast(`✓ Validación SAT exitosa${mv.isMulti ? ` (${mv.shortLabel})` : ''}: CFDI VIGENTE en servidores fiscales, RFC sin incidencias 69-B y domicilio localizado.`, 'success');
   }, 450);
 }
 
@@ -2632,18 +2683,21 @@ function collectSatDictamenData(overrides = null) {
   const srcCove = (overrides && overrides.cove) || APP_STATE.cove || {};
   const srcSat = (overrides && overrides.satValidation) || APP_STATE.satValidation || {};
   const srcGraph = (overrides && overrides.graph) || (typeof window !== 'undefined' && window.BACKEND_STATE ? window.BACKEND_STATE.currentGraph : null);
-  const srcM3 = (overrides && overrides.m3) || (typeof window !== 'undefined' && window.BACKEND_STATE ? window.BACKEND_STATE.expedienteMeta?.m3 : null) || {};
+  const ctxMov = (overrides && overrides.movementContext) || (typeof window !== 'undefined' && typeof window.obtenerContextoMovimientoActivo === 'function' ? window.obtenerContextoMovimientoActivo() : null);
+  const srcM3 = (overrides && overrides.m3) || ctxMov?.m3 || (typeof window !== 'undefined' && window.BACKEND_STATE ? window.BACKEND_STATE.expedienteMeta?.m3 : null) || {};
 
   const cfdi = srcSat.cfdi || {};
-  const calc = srcGraph?.calculo_aduanal || null;
+  const calc = ctxMov?.movement ? (ctxMov.calcScoped || null) : (srcGraph?.calculo_aduanal || null);
   const id = srcGraph?.identidad || {};
+  const isMultiMov = Boolean(ctxMov?.isMultiMovement);
   const isExpo = srcCove.tipoOperacion === 'TOCE.EXP' || calc?.tipoOperacion === 'EXPORTACION_RETORNO';
 
   const contribuyente = isExpo ? (srcCove.emisor || {}) : (srcCove.destinatario || {});
   const contraparte = isExpo ? (srcCove.destinatario || {}) : (srcCove.emisor || {});
 
   const rfcMx = clean(contribuyente.identificacion) ||
-    (id.rfc && id.rfc !== 'SIN_RFC' && id.rfc !== 'DESC' ? id.rfc : '') ||
+    (isMultiMov && ctxMov?.rfc ? ctxMov.rfc : '') ||
+    (!isMultiMov && id.rfc && id.rfc !== 'SIN_RFC' && id.rfc !== 'DESC' ? id.rfc : '') ||
     clean(srcM3.rfcMx);
   const razonMx = clean(contribuyente.nombre) || '—';
   const domMxObj = contribuyente.domicilio || {};
@@ -2661,8 +2715,12 @@ function collectSatDictamenData(overrides = null) {
   const nombreExt = clean(contraparte.nombre) || '—';
   const paisExt = clean(contraparte.domicilio?.pais) || '—';
 
+  const scopedNodes = (ctxMov?.movement && Array.isArray(ctxMov.graphNodes) && ctxMov.graphNodes.length > 0)
+    ? ctxMov.graphNodes
+    : (srcGraph?.nodes || []);
+
   const alerts = [];
-  (srcGraph?.nodes || []).forEach(n => {
+  scopedNodes.forEach(n => {
     const nodeAlerts = n?.audit?.alertas || [];
     nodeAlerts.forEach(a => {
       alerts.push({
@@ -2678,7 +2736,9 @@ function collectSatDictamenData(overrides = null) {
 
   const validaciones = Array.isArray(calc?.validaciones) ? calc.validaciones : [];
   const contribuciones = Array.isArray(calc?.contribuciones) ? calc.contribuciones : [];
-  const estructura = Array.isArray(srcGraph?.estructura_ordenada) ? srcGraph.estructura_ordenada : [];
+  const estructura = (ctxMov?.movement && Array.isArray(ctxMov.docs))
+    ? ctxMov.docs
+    : (Array.isArray(srcGraph?.estructura_ordenada) ? srcGraph.estructura_ordenada : []);
 
   let score = null;
   if (srcGraph?.metrics && srcGraph.metrics.score_auditoria !== undefined && srcGraph.metrics.score_auditoria !== null) {
@@ -2709,7 +2769,7 @@ function collectSatDictamenData(overrides = null) {
   }
 
   const clasesPresentes = new Set(estructura.map(d => d.clase_documento));
-  const nodeTypesText = (srcGraph?.nodes || []).map(n => `${n.type || ''} ${n.folio || ''}`).join(' ').toUpperCase();
+  const nodeTypesText = scopedNodes.map(n => `${n.type || ''} ${n.folio || ''}`).join(' ').toUpperCase();
   const soporteMaterialidad = [];
   if (clasesPresentes.has('PEDIMENTO_PDF') || clasesPresentes.has('SAAI_PEDIMENTO_M3') || nodeTypesText.includes('PEDIMENTO') || srcM3.pedimento) soporteMaterialidad.push('Pedimento / M3');
   if (clasesPresentes.has('CFDI_XML') || clasesPresentes.has('CFDI_PDF') || cfdi.uuid || nodeTypesText.includes('CFDI')) soporteMaterialidad.push('CFDI');
@@ -2719,17 +2779,18 @@ function collectSatDictamenData(overrides = null) {
   if (clasesPresentes.has('EDOCUMENT_ACUSE_PDF') || nodeTypesText.includes('E-DOCUMENT')) soporteMaterialidad.push('e-Documents');
   if (clasesPresentes.has('CERTIFICADO_ORIGEN_TMEC_PDF') || nodeTypesText.includes('T-MEC')) soporteMaterialidad.push('Certificado T-MEC');
 
-  let pedimentoNum = (id.numero_pedimento && id.numero_pedimento !== 'SIN_PEDIMENTO') ? id.numero_pedimento : (clean(srcM3.pedimento) || '');
+  let pedimentoNum = (ctxMov?.pedimento) || (!isMultiMov && id.numero_pedimento && id.numero_pedimento !== 'SIN_PEDIMENTO' ? id.numero_pedimento : '') || clean(srcM3.pedimento) || '';
   if (!pedimentoNum) {
-    for (const nd of (srcGraph?.nodes || [])) {
+    for (const nd of scopedNodes) {
       const m = String(nd?.folio || '').match(/\b\d{2}\s+\d{2}\s+\d{4}\s+(\d{7})\b/);
       if (m) { pedimentoNum = m[1]; break; }
     }
   }
   if (!pedimentoNum) pedimentoNum = '—';
+  const fileTag = ctxMov?.fileTag || '';
   const folioRef = pedimentoNum !== '—'
-    ? `DICT-SAT-${pedimentoNum}`
-    : `DICT-SAT-${(clean(srcCove.numeroFacturaOriginal) || new Date().toISOString().slice(0, 10)).replace(/[^\w.-]+/g, '')}`;
+    ? `DICT-SAT-${fileTag ? fileTag + '-' : ''}${pedimentoNum}`
+    : `DICT-SAT-${fileTag ? fileTag + '-' : ''}${(clean(srcCove.numeroFacturaOriginal) || new Date().toISOString().slice(0, 10)).replace(/[^\w.-]+/g, '')}`;
 
   const now = new Date();
   const dd = String(now.getDate()).padStart(2, '0');
@@ -2745,6 +2806,13 @@ function collectSatDictamenData(overrides = null) {
     veredicto,
     severity,
     isExpo,
+    movementId: ctxMov?.movementId || null,
+    movementLabel: ctxMov?.shortLabel || '',
+    movementTitle: ctxMov?.movement?.title || '',
+    movementDateLabel: ctxMov?.movement?.dateLabel || '',
+    movementMaterial: ctxMov?.movement?.materialSummary || '',
+    movementFileTag: fileTag,
+    isMultiMovement: isMultiMov,
     rfcMx: rfcMx || '—',
     razonMx,
     cpMx: clean(domMxObj.codigoPostal) || '—',
@@ -2753,11 +2821,11 @@ function collectSatDictamenData(overrides = null) {
     nombreExt,
     paisExt,
     pedimento: pedimentoNum,
-    patente: (id.patente && id.patente !== 'DESC') ? id.patente : (clean(srcM3.patente) || (srcCove.patenteAduanal || []).join(', ') || '—'),
-    aduana: (id.aduana && id.aduana !== 'DESC') ? id.aduana : (clean(srcM3.aduana) || '—'),
-    cvePedimento: (id.cve_pedimento && id.cve_pedimento !== 'DESC') ? id.cve_pedimento : (clean(srcM3.cvePedimento) || calc?.cvePedimento || '—'),
+    patente: ctxMov?.patente || (!isMultiMov && id.patente && id.patente !== 'DESC' ? id.patente : '') || clean(srcM3.patente) || (srcCove.patenteAduanal || []).join(', ') || '—',
+    aduana: ctxMov?.aduana || (!isMultiMov && id.aduana && id.aduana !== 'DESC' ? id.aduana : '') || clean(srcM3.aduana) || '—',
+    cvePedimento: ctxMov?.cvePedimento || (!isMultiMov && id.cve_pedimento && id.cve_pedimento !== 'DESC' ? id.cve_pedimento : '') || clean(srcM3.cvePedimento) || calc?.cvePedimento || '—',
     tipoOperacionLabel: isExpo ? 'EXPORTACIÓN (TOCE.EXP)' : 'IMPORTACIÓN (TOCE.IMP)',
-    totalDocs: estructura.length || (srcGraph?.nodes ? srcGraph.nodes.length : 0),
+    totalDocs: estructura.length || scopedNodes.length,
     score,
     batchName: srcGraph?.batchName || '—',
     dbId: srcGraph?.expediente_db_id || null,
@@ -2892,13 +2960,15 @@ function buildOfficialSatDictamenPdfBytes(ctx) {
   drawPageHeader(false);
 
   // SECCIÓN 1: IDENTIFICACIÓN FISCAL Y OPERACIÓN ADUANERA
-  drawKvSection('1. IDENTIFICACIÓN FISCAL DEL CONTRIBUYENTE Y OPERACIÓN ADUANERA (CFF / ART. 36-A LA)', [
+  const sec1DictamenRows = [
+    ...(ctx.movementLabel ? [['Movimiento', `${ctx.movementLabel}${ctx.movementTitle ? ` · ${ctx.movementTitle}` : ''}`, 'Fecha / Material', `${ctx.movementDateLabel || ctx.fechaFactura} · ${ctx.movementMaterial || '—'}`]] : []),
     ['RFC Contribuyente', ctx.rfcMx, 'Pedimento / Cve.', `${ctx.pedimento} / ${ctx.cvePedimento}`],
     ['Razón Social', ctx.razonMx, 'Patente / Aduana', `${ctx.patente} / ${ctx.aduana}`],
     ['Domicilio Fiscal', ctx.domMx, 'Tipo Operación', ctx.tipoOperacionLabel],
     ['Contraparte Ext.', `${ctx.taxIdExt} · ${ctx.nombreExt}`, 'País Contraparte', ctx.paisExt],
     ['Expediente / Docs', `${ctx.batchName} (${ctx.totalDocs} docs)`, 'Score / Multas', `${ctx.score !== null ? `${ctx.score}/100` : '—'} · Exp.: ${ctx.calc ? _fmtDictamenMoney(ctx.calc.exposicionMultasMxn, 'MXN') : '—'}`]
-  ]);
+  ];
+  drawKvSection('1. IDENTIFICACIÓN FISCAL DEL CONTRIBUYENTE Y OPERACIÓN ADUANERA (CFF / ART. 36-A LA)', sec1DictamenRows);
 
   // SECCIÓN 2: CERTIFICACIÓN CFDI 4.0 / SAT Y COVE
   drawKvSection('2. CERTIFICACIÓN DEL COMPROBANTE ANTE EL SAT (CFDI 4.0) Y VINCULACIÓN COVE', [
@@ -3151,6 +3221,7 @@ function renderOfficialSatPrintSheet(ctx) {
     <div class="cps-section">
       <div class="cps-section-title">1. Identificación Fiscal del Contribuyente y Operación Aduanera</div>
       <table class="cps-kv-table">
+        ${ctx.movementLabel ? `<tr><th>Movimiento</th><td><strong>${xmlEsc(ctx.movementLabel)}</strong>${ctx.movementTitle ? ` · ${xmlEsc(ctx.movementTitle)}` : ''}</td><th>Fecha / Material</th><td>${xmlEsc([ctx.movementDateLabel, ctx.movementMaterial].filter(Boolean).join(' · ') || '—')}</td></tr>` : ''}
         <tr><th>RFC Contribuyente</th><td style="font-family:monospace; font-weight:700;">${xmlEsc(ctx.rfcMx)}</td><th>Pedimento / Clave</th><td style="font-family:monospace;">${xmlEsc(`${ctx.pedimento} / ${ctx.cvePedimento}`)}</td></tr>
         <tr><th>Razón Social</th><td>${xmlEsc(ctx.razonMx)}</td><th>Patente / Aduana</th><td style="font-family:monospace;">${xmlEsc(`${ctx.patente} / ${ctx.aduana}`)}</td></tr>
         <tr><th>Domicilio Fiscal</th><td>${xmlEsc(ctx.domMx)}</td><th>Tipo Operación</th><td>${xmlEsc(ctx.tipoOperacionLabel)}</td></tr>
@@ -3196,29 +3267,34 @@ function exportSatAuditReport() {
   const blob = new Blob([pdfBytes], { type: 'application/pdf' });
   const url = URL.createObjectURL(blob);
   const safeName = (ctx.pedimento !== '—' ? ctx.pedimento : (ctx.facturaRef !== '—' ? ctx.facturaRef : ctx.rfcMx)).replace(/[^\w.-]+/g, '_');
+  const movSuffix = ctx.isMultiMovement && ctx.movementFileTag ? `${ctx.movementFileTag}_` : '';
   const a = document.createElement('a');
   a.href = url;
-  a.download = `DICTAMEN_SAT_OFICIAL_${safeName || 'EXPEDIENTE'}.pdf`;
+  a.download = `DICTAMEN_SAT_OFICIAL_${movSuffix}${safeName || 'EXPEDIENTE'}.pdf`;
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
   URL.revokeObjectURL(url);
 
+  const movPrefix = ctx.isMultiMovement && ctx.movementLabel ? `[${ctx.movementLabel}] ` : '';
   if (typeof addMovimientoRecord === 'function') {
     addMovimientoRecord({
       tipo: 'DICTAMEN_SAT_PDF',
-      descripcion: `Dictamen Técnico SAT generado en PDF (${ctx.veredicto})`,
+      descripcion: `${movPrefix}Dictamen Técnico SAT generado en PDF (${ctx.veredicto})`,
       referencia: ctx.folioControl,
       estatus: 'DESCARGADO'
     });
   }
+  if (ctx.movementId && typeof window.markMovementStepProgress === 'function') {
+    window.markMovementStepProgress(ctx.movementId, 'comparator', `Dictamen SAT PDF (${ctx.veredicto})`);
+  }
   if (typeof window.markWorkflowStepCompleted === 'function') {
-    window.markWorkflowStepCompleted('comparator', `Dictamen PDF (${ctx.veredicto})`);
+    window.markWorkflowStepCompleted('comparator', `${movPrefix}Dictamen PDF (${ctx.veredicto})`);
   }
   if (typeof window.recordWorkflowAction === 'function') {
-    window.recordWorkflowAction('comparator', 'Descargó Dictamen Técnico SAT en PDF', `${ctx.folioControl} · Veredicto: ${ctx.veredicto}`);
+    window.recordWorkflowAction('comparator', `${movPrefix}Descargó Dictamen Técnico SAT en PDF`, `${ctx.folioControl} · Veredicto: ${ctx.veredicto}`);
   }
-  showToast('✓ Dictamen Oficial SAT descargado en PDF correctamente.', 'success');
+  showToast(`✓ Dictamen Oficial SAT${ctx.isMultiMovement ? ` (${ctx.movementLabel})` : ''} descargado en PDF correctamente.`, 'success');
 }
 
 function printOfficialSatDictamen() {

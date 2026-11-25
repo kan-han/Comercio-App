@@ -80,6 +80,7 @@ function _defaultWorkflowState() {
     currentStepId: 'buzon',
     visitedSteps: {},
     completedSteps: {},
+    movementProgress: {},
     userActions: []
   };
 }
@@ -95,6 +96,7 @@ function loadWorkflowState() {
           currentStepId: parsed.currentStepId || 'buzon',
           visitedSteps: parsed.visitedSteps || {},
           completedSteps: parsed.completedSteps || {},
+          movementProgress: (parsed.movementProgress && typeof parsed.movementProgress === 'object') ? parsed.movementProgress : {},
           userActions: Array.isArray(parsed.userActions) ? parsed.userActions : []
         };
       }
@@ -175,12 +177,31 @@ function markWorkflowStepCompleted(stepId, summaryText = '') {
   }
 }
 
+function markMovementStepProgress(movementId, stepId, text = '') {
+  if (!movementId || !stepId) return;
+  if (!window.WORKFLOW_STATE) window.WORKFLOW_STATE = loadWorkflowState();
+  if (!window.WORKFLOW_STATE.movementProgress || typeof window.WORKFLOW_STATE.movementProgress !== 'object') {
+    window.WORKFLOW_STATE.movementProgress = {};
+  }
+  if (!window.WORKFLOW_STATE.movementProgress[movementId]) {
+    window.WORKFLOW_STATE.movementProgress[movementId] = {};
+  }
+  window.WORKFLOW_STATE.movementProgress[movementId][stepId] = text || 'Completado';
+  saveWorkflowState();
+
+  const secResumen = document.getElementById('sec-resumen');
+  if (secResumen && secResumen.style.display === 'block') {
+    renderWorkflowSummaryScreen();
+  }
+}
+
 /**
  * Reset per-expediente step completion when starting a clean capture.
  */
 function resetWorkflowExpedienteProgress() {
   if (!window.WORKFLOW_STATE) window.WORKFLOW_STATE = loadWorkflowState();
   window.WORKFLOW_STATE.completedSteps = {};
+  window.WORKFLOW_STATE.movementProgress = {};
   window.WORKFLOW_STATE.visitedSteps = { buzon: true };
   window.WORKFLOW_STATE.currentStepId = 'buzon';
   saveWorkflowState();
@@ -283,6 +304,10 @@ function renderWorkflowBar(activeSectionId) {
       fHint.textContent = 'Esta pantalla es complementaria. Vuelve al flujo guiado para continuar con tus pasos.';
     }
   }
+
+  if (typeof window.renderBarrasContextoMovimiento === 'function') {
+    window.renderBarrasContextoMovimiento();
+  }
 }
 
 function goWorkflowPrev() {
@@ -311,6 +336,7 @@ function _collectSummarySnapshot() {
   const profile = getSavedOperatorProfile() || { nombre: 'Operador', correo: '—', empresa: '—', rol: 'Operador', credencial: '' };
   const graph = (typeof BACKEND_STATE !== 'undefined' && BACKEND_STATE.currentGraph) ? BACKEND_STATE.currentGraph : null;
   const meta = (typeof BACKEND_STATE !== 'undefined' && BACKEND_STATE.expedienteMeta) ? BACKEND_STATE.expedienteMeta : null;
+  const movAnalysis = (typeof BACKEND_STATE !== 'undefined' && BACKEND_STATE.movementAnalysis) ? BACKEND_STATE.movementAnalysis : null;
   const cove = (typeof APP_STATE !== 'undefined' && APP_STATE.cove) ? APP_STATE.cove : {};
   const mve = (typeof APP_STATE !== 'undefined' && APP_STATE.mve) ? APP_STATE.mve : {};
 
@@ -321,6 +347,15 @@ function _collectSummarySnapshot() {
   const alertsCount = nodes.reduce((acc, n) => acc + ((n?.audit?.alertas || []).length), 0);
   const phantomCount = nodes.filter(n => n.format === 'FALTANTE' || n.status === 'danger').length;
   const scoreVal = graph?.metrics?.score_auditoria ?? null;
+
+  const movStats = movAnalysis?.stats || {};
+  const movementsList = Array.isArray(movAnalysis?.movements) ? movAnalysis.movements : [];
+  const badDocsList = Array.isArray(movAnalysis?.badDocs) ? movAnalysis.badDocs : [];
+  const totalFilesEvaluated = movStats.totalFilesEvaluated ?? estructura.length;
+  const validDocsCount = movStats.validDocsCount ?? Math.max(0, estructura.length - badDocsList.length);
+  const badDocsCount = movStats.badDocsCount ?? badDocsList.length;
+  const badDocsPct = movStats.badDocsPct ?? (totalFilesEvaluated > 0 ? Math.round((badDocsCount / totalFilesEvaluated) * 1000) / 10 : 0);
+  const totalMovements = movStats.totalMovements ?? (movementsList.length || (estructura.length > 0 ? 1 : 0));
 
   const folderCounts = {};
   estructura.forEach(d => {
@@ -344,6 +379,7 @@ function _collectSummarySnapshot() {
     clave: id.cve_pedimento && id.cve_pedimento !== 'DESC' ? id.cve_pedimento : (calc?.cvePedimento || meta?.m3?.cvePedimento || '—'),
     rfc: id.rfc && id.rfc !== 'SIN_RFC' ? id.rfc : (cove.emisor?.identificacion || meta?.m3?.rfcMx || '—'),
     totalDocs: estructura.length,
+    totalFilesEvaluated,
     totalNodes: nodes.length,
     totalCoves: meta?.coveList?.length || (cove.numeroFacturaOriginal ? 1 : 0),
     facturaActiva: cove.numeroFacturaOriginal || '—',
@@ -351,6 +387,13 @@ function _collectSummarySnapshot() {
     alertsCount,
     phantomCount,
     scoreVal,
+    totalMovements,
+    isMultiMovement: Boolean(movStats.isMultiMovement || totalMovements > 1),
+    movements: movementsList,
+    validDocsCount,
+    badDocsCount,
+    badDocsPct,
+    badDocs: badDocsList,
     folderCounts,
     valFactUsd,
     valComercialMxn,
@@ -381,6 +424,100 @@ function renderWorkflowSummaryScreen() {
         </div>
       `).join('')
     : '<p class="text-xs text-slate-500 dark:text-gray-400">Aún no se ha cargado un expediente en esta sesión. Ve al Paso 1 (Buzón) para subir tu carpeta o .ZIP.</p>';
+
+  const ctxMov = (typeof window.obtenerContextoMovimientoActivo === 'function') ? window.obtenerContextoMovimientoActivo() : null;
+  const movProgressMap = wf.movementProgress || {};
+  const activePedDisplay = ctxMov?.pedimento || snap.pedimento;
+  const activeClaveDisplay = ctxMov?.cvePedimento || snap.clave;
+  const activeRfcDisplay = ctxMov?.rfc || snap.rfc;
+  const activePatenteDisplay = ctxMov?.patente || snap.patente;
+  const activeAduanaDisplay = ctxMov?.aduana || snap.aduana;
+  const activeMovBadge = ctxMov?.shortLabel
+    ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-200">${_wfEsc(ctxMov.shortLabel)}</span>`
+    : '';
+
+  const movChipsHtml = snap.movements.length > 0
+    ? snap.movements.map(mov => {
+        const isMovAct = ctxMov?.movementId === mov.id;
+        const mProg = movProgressMap[mov.id] || {};
+        const progPills = [
+          mProg.cove ? `<span class="px-2 py-0.5 rounded-md bg-indigo-100 dark:bg-indigo-950/60 text-indigo-800 dark:text-indigo-200 font-semibold text-[10px]">COVE: ${_wfEsc(mProg.cove)}</span>` : '',
+          mProg.comparator ? `<span class="px-2 py-0.5 rounded-md bg-teal-100 dark:bg-teal-950/60 text-teal-800 dark:text-teal-200 font-semibold text-[10px]">SAT: ${_wfEsc(mProg.comparator)}</span>` : '',
+          mProg.mve ? `<span class="px-2 py-0.5 rounded-md bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-200 font-semibold text-[10px]">MVE: ${_wfEsc(mProg.mve)}</span>` : ''
+        ].filter(Boolean).join('');
+        return `
+        <div class="p-3.5 rounded-2xl bg-slate-50 dark:bg-gray-900/60 ${isMovAct ? 'border-2 border-blue-500 ring-2 ring-blue-500/15' : 'border border-slate-200 dark:border-gray-700'} flex flex-col justify-between gap-2.5 min-w-0">
+          <div class="min-w-0 flex-1">
+            <div class="flex items-center gap-2 flex-wrap">
+              <span class="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-sky-300">${_wfEsc(mov.shortLabel)}</span>
+              ${isMovAct ? '<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-blue-600 text-white">Activo</span>' : ''}
+              <strong class="text-xs font-mono text-slate-900 dark:text-white break-all">${_wfEsc(mov.folderName)}</strong>
+            </div>
+            <p class="text-[11px] text-slate-500 dark:text-gray-400 mt-1 break-words">
+              Pedimento: <strong>${_wfEsc(mov.pedimento || '—')}</strong> · Clave: <strong>${_wfEsc(mov.cvePedimento || '—')}</strong> · ${mov.docIndices.length} archivo(s)
+            </p>
+            <p class="text-[11px] text-slate-600 dark:text-gray-300 mt-0.5 break-words">
+              ${mov.dateLabel ? `<span class="font-mono">Fechas: <strong>${_wfEsc(mov.dateLabel)}</strong></span>` : ''}${mov.dateLabel && mov.materialSummary ? ' · ' : ''}${mov.materialSummary ? `<span>Material: <strong>${_wfEsc(mov.materialSummary)}</strong></span>` : ''}
+            </p>
+            ${progPills ? `<div class="mt-2 flex flex-wrap gap-1.5">${progPills}</div>` : ''}
+          </div>
+          ${snap.hasExpediente ? `
+            <div class="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-200/70 dark:border-gray-700/70">
+              <button type="button" onclick="if(typeof trabajarMovimientoEnPaso==='function') trabajarMovimientoEnPaso('${_wfEsc(mov.id)}', 'cove')" class="px-2.5 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-bold whitespace-nowrap cursor-pointer">
+                <i class="fa-solid fa-file-invoice mr-1"></i>COVE
+              </button>
+              <button type="button" onclick="if(typeof trabajarMovimientoEnPaso==='function') trabajarMovimientoEnPaso('${_wfEsc(mov.id)}', 'comparator')" class="px-2.5 py-1.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-[11px] font-bold whitespace-nowrap cursor-pointer">
+                <i class="fa-solid fa-shield-halved mr-1"></i>SAT
+              </button>
+              <button type="button" onclick="if(typeof apiDescargarZipOrdenado==='function') apiDescargarZipOrdenado('${_wfEsc(snap.dbId)}', '${_wfEsc(mov.id)}')" class="px-2.5 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-[11px] font-bold whitespace-nowrap cursor-pointer">
+                <i class="fa-solid fa-file-zipper mr-1"></i>.ZIP ${_wfEsc(mov.shortLabel)}
+              </button>
+            </div>
+          ` : ''}
+        </div>
+      `;
+      }).join('')
+    : '<p class="text-xs text-slate-500 dark:text-gray-400">Sin movimientos analizados todavía en esta sesión.</p>';
+
+  const badDocsHtml = snap.badDocs.length > 0
+    ? `
+      <div class="mt-4 p-4 sm:p-5 rounded-2xl border-2 border-rose-500 bg-rose-50/90 dark:bg-rose-950/35 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h4 class="text-sm font-extrabold text-rose-800 dark:text-rose-200 flex items-center gap-2">
+            <i class="fa-solid fa-triangle-exclamation text-rose-600 dark:text-rose-400"></i>
+            <span>Documentos marcados en rojo (mal o no pertenecen al expediente): ${snap.badDocsCount}</span>
+          </h4>
+          <span class="px-2.5 py-0.5 rounded-full text-[11px] font-mono font-bold bg-rose-600 text-white">
+            ${snap.badDocsPct}% del lote
+          </span>
+        </div>
+        <div class="space-y-2 max-h-64 overflow-y-auto">
+          ${snap.badDocs.map(b => `
+            <div class="p-3 rounded-xl bg-white/95 dark:bg-gray-900/80 border border-rose-300 dark:border-rose-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 min-w-0">
+              <div class="min-w-0 flex-1">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-600 text-white">${_wfEsc(b.badgeLabel || 'NO PERTENECE')}</span>
+                  <strong class="text-xs font-mono text-rose-900 dark:text-rose-100 break-all">${_wfEsc(b.archivo_original)}</strong>
+                  ${b.detectedDate ? `<span class="px-1.5 py-0.5 rounded bg-rose-100 dark:bg-rose-900/50 text-rose-800 dark:text-rose-200 font-mono text-[10px]">${_wfEsc(b.detectedDate)}</span>` : ''}
+                  ${b.materialPreview ? `<span class="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-200 text-[10px]">${_wfEsc(b.materialPreview)}</span>` : ''}
+                </div>
+                <p class="text-[11px] text-rose-700 dark:text-rose-300 mt-1 break-words">${_wfEsc((b.reasons || []).map(r => r.text || r).join(' · '))}</p>
+              </div>
+              <div class="flex items-center gap-2 shrink-0">
+                ${Number.isInteger(b.docIndex) && b.docIndex >= 0 ? `
+                  <button type="button" onclick="if(typeof abrirArchivoExpediente==='function') abrirArchivoExpediente(${b.docIndex})" class="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold whitespace-nowrap cursor-pointer">
+                    <i class="fa-solid fa-eye mr-1"></i>Abrir
+                  </button>
+                ` : `
+                  <span class="px-2 py-1 rounded-lg bg-rose-100 dark:bg-rose-900/50 text-rose-800 dark:text-rose-200 text-[10px] font-mono">Solo local (0 KB)</span>
+                `}
+              </div>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+    `
+    : '';
 
   const checklistHtml = WORKFLOW_STEPS.map((s) => {
     const doneTxt = wf.completedSteps[s.id];
@@ -454,12 +591,53 @@ function renderWorkflowSummaryScreen() {
       </div>
     </div>
 
+    <!-- A2. Movimientos y Estadísticas Finales de Calidad Documental -->
+    <div class="bg-white dark:bg-gray-800 rounded-3xl p-6 sm:p-7 border border-slate-200 dark:border-gray-700 shadow-sm space-y-4">
+      <div class="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-200/80 dark:border-gray-700">
+        <div>
+          <h3 class="text-base sm:text-lg font-extrabold text-slate-900 dark:text-white flex items-center gap-2">
+            <i class="fa-solid fa-layer-group text-blue-600"></i> Estadísticas de Movimientos y Validación Documental
+          </h3>
+          <p class="text-xs text-slate-500 dark:text-gray-400 mt-0.5">
+            Separación automática de movimientos aduanales, conteo de archivos válidos y anomalías marcadas en rojo.
+          </p>
+        </div>
+        ${snap.isMultiMovement ? `
+          <span class="px-3 py-1 rounded-full text-xs font-bold bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300">
+            Múltiples movimientos detectados (${snap.totalMovements})
+          </span>
+        ` : ''}
+      </div>
+
+      <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3 text-xs">
+        <div class="p-4 rounded-2xl bg-sky-50/70 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800/70">
+          <span class="text-sky-700 dark:text-sky-400 uppercase text-[10px] font-bold block">Movimientos separados</span>
+          <strong class="text-xl font-extrabold font-mono text-slate-900 dark:text-white mt-1 block">${snap.totalMovements}</strong>
+        </div>
+        <div class="p-4 rounded-2xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/70">
+          <span class="text-emerald-700 dark:text-emerald-400 uppercase text-[10px] font-bold block">Documentos válidos</span>
+          <strong class="text-xl font-extrabold font-mono text-slate-900 dark:text-white mt-1 block">${snap.validDocsCount} <span class="text-xs font-normal text-slate-500">/ ${snap.totalFilesEvaluated}</span></strong>
+        </div>
+        <div class="p-4 rounded-2xl ${snap.badDocsCount > 0 ? 'bg-rose-100/90 dark:bg-rose-950/50 border-2 border-rose-500' : 'bg-slate-50 dark:bg-gray-900/60 border border-slate-200 dark:border-gray-700'}">
+          <span class="${snap.badDocsCount > 0 ? 'text-rose-700 dark:text-rose-300' : 'text-slate-400'} uppercase text-[10px] font-bold block">En rojo / No pertenecen</span>
+          <strong class="text-xl font-extrabold font-mono ${snap.badDocsCount > 0 ? 'text-rose-700 dark:text-rose-300' : 'text-slate-900 dark:text-white'} mt-1 block">${snap.badDocsCount} <span class="text-xs font-bold">(${snap.badDocsPct}%)</span></strong>
+        </div>
+        <div class="p-4 rounded-2xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/70">
+          <span class="text-amber-700 dark:text-amber-400 uppercase text-[10px] font-bold block">Faltantes Anexo 22</span>
+          <strong class="text-xl font-extrabold font-mono text-slate-900 dark:text-white mt-1 block">${snap.phantomCount}</strong>
+        </div>
+      </div>
+
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-3">${movChipsHtml}</div>
+      ${badDocsHtml}
+    </div>
+
     <!-- B. What Was Processed -->
     <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
       <div class="lg:col-span-7 bg-white dark:bg-gray-800 rounded-3xl p-6 sm:p-7 border border-slate-200 dark:border-gray-700 shadow-sm space-y-5 min-w-0">
-        <div class="flex items-center justify-between gap-3 pb-3 border-b border-slate-200/80 dark:border-gray-700">
-          <h3 class="text-base sm:text-lg font-extrabold text-slate-900 dark:text-white flex items-center gap-2">
-            <i class="fa-solid fa-box-archive text-blue-600"></i> Lo que se procesó del expediente
+        <div class="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-200/80 dark:border-gray-700">
+          <h3 class="text-base sm:text-lg font-extrabold text-slate-900 dark:text-white flex items-center gap-2 flex-wrap">
+            <i class="fa-solid fa-box-archive text-blue-600"></i> Lo que se procesó del expediente ${activeMovBadge}
           </h3>
           <span class="px-2.5 py-1 rounded-full text-xs font-bold ${snap.hasExpediente ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300' : 'bg-slate-100 text-slate-600'}">
             ${snap.hasExpediente ? `Expediente #${_wfEsc(snap.dbId)}` : 'Sin carga activa'}
@@ -469,11 +647,11 @@ function renderWorkflowSummaryScreen() {
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
           <div class="p-3.5 rounded-2xl bg-slate-50 dark:bg-gray-900/60 border border-slate-200/70 dark:border-gray-700 min-w-0">
             <span class="text-slate-400 block uppercase text-[10px] font-bold">Pedimento / Clave</span>
-            <strong class="text-sm font-mono text-slate-900 dark:text-white break-words block mt-0.5">${_wfEsc(snap.pedimento)} · ${_wfEsc(snap.clave)}</strong>
+            <strong class="text-sm font-mono text-slate-900 dark:text-white break-words block mt-0.5">${_wfEsc(activePedDisplay)} · ${_wfEsc(activeClaveDisplay)}</strong>
           </div>
           <div class="p-3.5 rounded-2xl bg-slate-50 dark:bg-gray-900/60 border border-slate-200/70 dark:border-gray-700 min-w-0">
             <span class="text-slate-400 block uppercase text-[10px] font-bold">RFC / Patente / Aduana</span>
-            <strong class="text-sm font-mono text-slate-900 dark:text-white break-all block mt-0.5">${_wfEsc(snap.rfc)} · ${_wfEsc(snap.patente)} / ${_wfEsc(snap.aduana)}</strong>
+            <strong class="text-sm font-mono text-slate-900 dark:text-white break-all block mt-0.5">${_wfEsc(activeRfcDisplay)} · ${_wfEsc(activePatenteDisplay)} / ${_wfEsc(activeAduanaDisplay)}</strong>
           </div>
           <div class="p-3.5 rounded-2xl bg-slate-50 dark:bg-gray-900/60 border border-slate-200/70 dark:border-gray-700 min-w-0">
             <span class="text-slate-400 block uppercase text-[10px] font-bold">Documentos / COVEs</span>
@@ -512,14 +690,14 @@ function renderWorkflowSummaryScreen() {
 
         <div class="pt-3 border-t border-slate-200/80 dark:border-gray-700 grid grid-cols-1 sm:grid-cols-2 gap-2">
           <button type="button" onclick="if(typeof downloadCovePdf==='function') downloadCovePdf()" class="px-3 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold cursor-pointer">
-            <i class="fa-solid fa-file-pdf mr-1"></i> Descargar COVE PDF
+            <i class="fa-solid fa-file-pdf mr-1"></i> COVE PDF${ctxMov?.isMultiMovement ? ` (${_wfEsc(ctxMov.shortLabel)})` : ''}
           </button>
           <button type="button" onclick="if(typeof exportSatAuditReport==='function') exportSatAuditReport()" class="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer">
-            <i class="fa-solid fa-shield-halved mr-1"></i> Dictamen SAT PDF
+            <i class="fa-solid fa-shield-halved mr-1"></i> Dictamen SAT PDF${ctxMov?.isMultiMovement ? ` (${_wfEsc(ctxMov.shortLabel)})` : ''}
           </button>
           ${snap.hasExpediente ? `
             <button type="button" onclick="if(typeof apiDescargarZipOrdenado==='function') apiDescargarZipOrdenado('${_wfEsc(snap.dbId)}')" class="sm:col-span-2 px-3 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold cursor-pointer">
-              <i class="fa-solid fa-file-zipper mr-1"></i> Descargar .ZIP Ordenado Anti-Multas
+              <i class="fa-solid fa-file-zipper mr-1"></i> Descargar .ZIP por Movimientos
             </button>
           ` : ''}
         </div>
@@ -555,17 +733,36 @@ function renderWorkflowSummaryScreen() {
 function copyWorkflowSummaryText() {
   const snap = _collectSummarySnapshot();
   const wf = window.WORKFLOW_STATE || _defaultWorkflowState();
+  const ctxMov = (typeof window.obtenerContextoMovimientoActivo === 'function') ? window.obtenerContextoMovimientoActivo() : null;
+  const movProgMap = wf.movementProgress || {};
   const lines = [
     'RESUMEN EJECUTIVO DE OPERACIÓN · COMOD',
     `Operador: ${snap.profile.nombre} (${snap.profile.rol || 'Operador'}${snap.profile.empresa ? ' · ' + snap.profile.empresa : ''})`,
     `Expediente: #${snap.dbId} · ${snap.batchName}`,
-    `Pedimento: ${snap.pedimento} · Clave: ${snap.clave} · RFC: ${snap.rfc} · Patente/Aduana: ${snap.patente}/${snap.aduana}`,
+    ...(ctxMov?.shortLabel ? [`Movimiento activo en flujo: ${ctxMov.shortLabel}${ctxMov.pedimento ? ' · Pedimento ' + ctxMov.pedimento : ''}`] : []),
+    `Pedimento: ${ctxMov?.pedimento || snap.pedimento} · Clave: ${ctxMov?.cvePedimento || snap.clave} · RFC: ${ctxMov?.rfc || snap.rfc} · Patente/Aduana: ${ctxMov?.patente || snap.patente}/${ctxMov?.aduana || snap.aduana}`,
+    `Movimientos detectados: ${snap.totalMovements} · Válidos: ${snap.validDocsCount}/${snap.totalFilesEvaluated} · En rojo (mal / no pertenecen): ${snap.badDocsCount} (${snap.badDocsPct}%)`,
     `Documentos: ${snap.totalDocs} archivos · COVEs: ${snap.totalCoves} · Factura activa: ${snap.facturaActiva} (${snap.fechaExpedicion})`,
     `Valor Facturas USD: ${snap.valFactUsd || 0} · Valor Aduana MXN: ${snap.valAduanaMxn || 0}`,
     `Score Auditoría: ${snap.scoreVal !== null ? snap.scoreVal + '/100' : 'Sin auditar'} · Alertas: ${snap.alertsCount} · Faltantes: ${snap.phantomCount}`,
-    '',
-    'ACCIONES REALIZADAS POR EL USUARIO:'
   ];
+  if (snap.movements.length > 0) {
+    lines.push('', 'MOVIMIENTOS SEPARADOS:');
+    snap.movements.forEach(m => {
+      const mProg = movProgMap[m.id] || {};
+      const progTxt = [mProg.cove ? `COVE: ${mProg.cove}` : '', mProg.comparator ? `SAT: ${mProg.comparator}` : '', mProg.mve ? `MVE: ${mProg.mve}` : ''].filter(Boolean).join(' · ');
+      const extraMov = [m.dateLabel ? `Fechas ${m.dateLabel}` : '', m.materialSummary ? `Material: ${m.materialSummary}` : '', progTxt].filter(Boolean).join(' · ');
+      lines.push(`- ${m.shortLabel} (${m.folderName}): Pedimento ${m.pedimento || '—'} · Clave ${m.cvePedimento || '—'} · ${m.docIndices.length} archivo(s)${extraMov ? ' · ' + extraMov : ''}`);
+    });
+  }
+  if (snap.badDocs.length > 0) {
+    lines.push('', 'DOCUMENTOS MARCADOS EN ROJO (MAL O NO PERTENECEN):');
+    snap.badDocs.forEach(b => {
+      const ctx = [b.detectedDate ? `Fecha: ${b.detectedDate}` : '', b.materialPreview ? `Material: ${b.materialPreview}` : ''].filter(Boolean).join(' · ');
+      lines.push(`- ${b.archivo_original} [${b.badgeLabel || 'NO PERTENECE'}]${ctx ? ' (' + ctx + ')' : ''}: ${(b.reasons || []).map(r => r.text || r).join('; ')}`);
+    });
+  }
+  lines.push('', 'ACCIONES REALIZADAS POR EL USUARIO:');
   wf.userActions.slice(0, 25).forEach(a => {
     lines.push(`- [${a.time}] (${a.stepLabel}) ${a.title}${a.detail ? ' — ' + a.detail : ''}`);
   });
@@ -1104,6 +1301,7 @@ async function refreshLandingStats() {
 window.WORKFLOW_STEPS = WORKFLOW_STEPS;
 window.recordWorkflowAction = recordWorkflowAction;
 window.markWorkflowStepCompleted = markWorkflowStepCompleted;
+window.markMovementStepProgress = markMovementStepProgress;
 window.resetWorkflowExpedienteProgress = resetWorkflowExpedienteProgress;
 window.renderWorkflowBar = renderWorkflowBar;
 window.goWorkflowPrev = goWorkflowPrev;

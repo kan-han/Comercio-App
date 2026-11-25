@@ -44,7 +44,7 @@
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     
     <!-- Custom Design System Stylesheet -->
-    <link rel="stylesheet" href="css/style.css?v=20261124h">
+    <link rel="stylesheet" href="css/style.css?v=20261125d">
 </head>
 <body class="bg-gray-50 text-gray-800 dark:bg-gray-900 dark:text-gray-200 min-h-screen flex flex-col antialiased transition-colors duration-300">
 
@@ -321,6 +321,9 @@
                         </button>
                     </div>
                 </div>
+
+                <!-- Row 3: Active Movement Selector & Context (COVE / SAT / MVE / Grafo) -->
+                <div id="wf-movement-context-bar" class="hidden pt-3 border-t border-slate-200/70 dark:border-gray-700/70 flex flex-col md:flex-row md:items-center justify-between gap-2.5"></div>
             </div>
         </div>
 
@@ -1018,7 +1021,7 @@
                     <!-- Master Dropzone Area -->
                     <div id="master-dropzone" ondragover="handleDragOver(event)" ondragleave="handleDragLeave(event)" ondrop="handleMasterDrop(event)" class="mt-8 border-2 border-dashed border-sky-300 dark:border-sky-700 hover:border-brand-500 dark:hover:border-brand-400 bg-sky-50/50 dark:bg-sky-950/20 hover:bg-sky-50 dark:hover:bg-sky-950/40 rounded-2xl p-8 sm:p-12 text-center transition-all cursor-pointer group">
                         <!-- Hidden inputs for loose files and webkitdirectory folder upload -->
-                        <input type="file" id="master-file-input" multiple accept=".pdf,.xml,.zip,.csv,.xlsx,.txt,.m3,.092,.007,.err" class="hidden" onchange="handleMasterFiles(this.files)">
+                        <input type="file" id="master-file-input" multiple class="hidden" onchange="handleMasterFiles(this.files)">
                         <input type="file" id="master-folder-input" webkitdirectory directory multiple class="hidden" onchange="handleMasterFiles(this.files)">
 
                         <div class="w-16 h-16 sm:w-20 sm:h-20 mx-auto mb-4 rounded-2xl bg-gradient-to-tr from-sky-500 to-indigo-600 text-white flex items-center justify-center text-3xl sm:text-4xl shadow-lg shadow-sky-500/30 group-hover:scale-105 transition-transform">
@@ -1089,6 +1092,9 @@
                             </button>
                         </div>
                     </div>
+
+                    <!-- Movement Filter Tabs (Dynamic) -->
+                    <div id="buzon-movement-tabs" class="hidden mb-6"></div>
 
                     <!-- Container ZIP Inspection & Unpacking Details (Dynamic) -->
                     <div id="zip-extraction-report" class="hidden mb-6 p-5 sm:p-6 rounded-2xl bg-amber-50/70 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-800/60 shadow-sm transition-all">
@@ -1246,6 +1252,9 @@
                         </label>
                     </div>
                 </div>
+
+                <!-- Movement Context Selector Bar (COVE) -->
+                <div id="cove-movement-context-bar" class="hidden mb-5"></div>
 
                 <!-- Multi-COVE Selector Bar (Visible when expediente contains 1+ COVEs/Facturas) -->
                 <div id="cove-expediente-selector-bar" class="hidden mb-5 p-4 sm:p-5 rounded-2xl bg-sky-50/90 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800 flex flex-col xl:flex-row xl:items-center justify-between gap-4">
@@ -1815,6 +1824,9 @@
                     </div>
                 </div>
 
+                <!-- Movement Context Selector Bar (Auditoría SAT) -->
+                <div id="sat-movement-context-bar" class="hidden mb-5"></div>
+
                 <!-- 4 Live SAT Connection & Fiscal Status KPI Cards -->
                 <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4 mb-6">
                     <!-- Card 1: WebServices SAT Connection -->
@@ -1985,8 +1997,11 @@
                             Cálculo del Valor en Aduana conforme al Artículo 81 del Reglamento de la Ley Aduanera (Precio Pagado + Incrementables − Decrementables).
                         </p>
                     </div>
-                    <button class="btn btn-primary" onclick="showToast('Expediente MVE guardado exitosamente.', 'success')">Guardar MVE</button>
+                    <button class="btn btn-primary" onclick="guardarMveMovimientoActivo()">Guardar MVE</button>
                 </div>
+
+                <!-- Movement Context Selector Bar (MVE E2) -->
+                <div id="mve-movement-context-bar" class="hidden mb-5"></div>
 
                 <div class="mve-cards-grid">
                     <div class="mve-calc-box">
@@ -2556,7 +2571,7 @@
          4.2 MODAL VISOR DE ARCHIVOS DEL EXPEDIENTE
          ==================================================================== -->
     <div id="file-viewer-modal" role="dialog" aria-modal="true" aria-labelledby="fv-title" class="fixed inset-0 z-[110] flex items-center justify-center hidden bg-slate-900/75 backdrop-blur-sm p-3 sm:p-6" onclick="if(event.target === this) cerrarVisorArchivoExpediente()">
-        <div class="bg-white dark:bg-gray-900 rounded-2xl shadow-2xl border border-slate-200 dark:border-gray-700 w-full max-w-5xl h-[88vh] flex flex-col overflow-hidden">
+        <div class="bg-white dark:bg-gray-900 rounded-2xl shadow-2xl border border-slate-200 dark:border-gray-700 w-full max-w-6xl h-[90vh] flex flex-col overflow-hidden">
             <!-- Header -->
             <div class="px-4 sm:px-6 py-3.5 border-b border-slate-200 dark:border-gray-800 bg-slate-50 dark:bg-gray-900 flex flex-wrap items-center justify-between gap-3 shrink-0">
                 <div class="flex items-center gap-3 min-w-0">
@@ -2582,6 +2597,8 @@
                     </button>
                 </div>
             </div>
+            <!-- Multi-Movement & File Switcher Bar (Dynamic) -->
+            <div id="fv-movement-bar" class="hidden px-4 sm:px-6 py-2.5 border-b border-slate-200 dark:border-gray-800 bg-white dark:bg-gray-900/95 shrink-0"></div>
             <!-- Viewer Body -->
             <div id="fv-body" class="flex-1 overflow-auto bg-slate-100 dark:bg-gray-950 relative"></div>
         </div>
@@ -2601,8 +2618,8 @@
     </script>
 
     <!-- Core Logic Scripts -->
-    <script src="js/app.js?v=20261124h"></script>
-    <script src="js/backend-integration.js?v=20261124h"></script>
-    <script src="js/landing.js?v=20261124h"></script>
+    <script src="js/app.js?v=20261125d"></script>
+    <script src="js/backend-integration.js?v=20261125d"></script>
+    <script src="js/landing.js?v=20261125d"></script>
 </body>
 </html>
